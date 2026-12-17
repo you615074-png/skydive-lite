@@ -187,6 +187,8 @@ skydive-lite/
 
 ### 4.4 路线图
 
+> 以下为初版草图，已被 [DESIGN.md](DESIGN.md) §9 的分阶段计划（含每步验证与 DoD）取代。
+
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | **P0** | 重构成 provider 抽象 + OpenAI 兼容适配，加能力探测、降采样、上下文裁剪、安全护栏；CLI | 同一个任务（例如计算器）能用 DeepSeek、OpenAI、Qwen-VL、本地 Ollama VL 中至少 3 个跑通 |

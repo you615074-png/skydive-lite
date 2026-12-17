@@ -1,7 +1,7 @@
 # skydive-lite
 
 > 开源、可接任意 OpenAI 兼容模型的“看屏幕 + 操作电脑”agent（开发中）。与 OpenAI 无关，非官方产品。
-> 实现原理与复刻方案见 [docs/ANALYSIS.md](docs/ANALYSIS.md)。下面是当前 v0 原型（DeepSeek 专用）的说明。
+> 实现原理与复刻方案见 [docs/ANALYSIS.md](docs/ANALYSIS.md)，软件设计（需求/ADR/接口/验证计划）见 [docs/DESIGN.md](docs/DESIGN.md)。下面是当前 v0 原型（DeepSeek 专用）的说明。
 
 用 **DeepSeek-V4.1-Flash-1214**（`deepseek-flash`）驱动本机 macOS 桌面的极简 computer-use demo：截图 → 模型给点击/输入/滚动的工具调用 → 本机 cua-driver 执行 → 再截图，循环到完成。约 250 行 Python，无第三方依赖（系统自带 python3 即可）。
 
