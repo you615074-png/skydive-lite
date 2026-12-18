@@ -1,0 +1,203 @@
+"""Command line: run / probe / check / providers."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tomllib
+from typing import Any
+
+from .providers import PRESETS, OpenAICompat, lookup_key
+from .types import Capabilities
+
+CONFIG = os.path.expanduser("~/.config/skydive-lite/config.toml")
+
+
+def load_profile(name: str | None) -> dict[str, Any]:
+    cfg: dict[str, Any] = {}
+    if os.path.exists(CONFIG):
+        with open(CONFIG, "rb") as f:
+            cfg = tomllib.load(f)
+    name = name or cfg.get("default_profile")
+    if not name:
+        return {}
+    prof = (cfg.get("profiles") or {}).get(name)
+    if prof is None:
+        if name in PRESETS:
+            return {"preset": name}
+        raise SystemExit(f"配置里没有 profile {name!r}（{CONFIG}）")
+    return dict(prof)
+
+
+def make_client(a: argparse.Namespace) -> tuple[OpenAICompat, dict[str, Any]]:
+    prof = load_profile(a.profile)
+    preset_name = a.provider or prof.get("preset")
+    preset = PRESETS.get(preset_name or "", {})
+    if preset_name and not preset:
+        raise SystemExit(f"未知 provider {preset_name!r}；可选：{', '.join(PRESETS)}")
+    base_url = a.base_url or prof.get("base_url") or preset.get("base_url")
+    model = a.model or prof.get("model")
+    key_env = a.api_key_env or prof.get("api_key_env") or preset.get("api_key_env", "")
+    if not base_url or not model:
+        raise SystemExit("需要 --provider/--base-url 和 --model（或在 ~/.config/skydive-lite/config.toml 里配置 profile）")
+    key = lookup_key(key_env)
+    local = base_url.startswith(("http://localhost", "http://127.0.0.1"))
+    if not key and key_env and not local:
+        raise SystemExit(f"找不到 API Key：请设置环境变量 {key_env}（或写进 ~/.config/skydive-lite/.env）")
+    extra = dict(prof.get("extra") or {})
+    if a.extra:
+        extra.update(json.loads(a.extra))
+    client = OpenAICompat(base_url=base_url, model=model, api_key=key, extra=extra,
+                          timeout=float(prof.get("timeout", 180)), name=preset_name or "custom")
+    return client, prof
+
+
+def get_caps(client: OpenAICompat, a: argparse.Namespace, prof: dict[str, Any], img_w: int, img_h: int) -> Capabilities:
+    from .probe import load_cached, run_probe, save_cached
+    caps = None if getattr(a, "reprobe", False) else load_cached(client.base_url, client.model, img_w, img_h)
+    if caps is None:
+        print(f"== 能力探测：{client.model} @ {client.base_url}（约 7 次请求）")
+        rep = run_probe(client, img_w, img_h, verbose=lambda s: print("   " + s))
+        caps = rep.caps
+        save_cached(client.base_url, client.model, img_w, img_h, caps)
+        print(f"   用时 {rep.seconds:.1f}s，{rep.calls} 次请求")
+    # explicit overrides win over the probe
+    if getattr(a, "coord_mode", None) or prof.get("coord_mode"):
+        caps.coord_mode = a.coord_mode or prof["coord_mode"]
+    tools_pref = getattr(a, "mode", None) or prof.get("mode") or "auto"
+    if tools_pref == "tools":
+        caps.tools = True
+    elif tools_pref == "text":
+        caps.tools = False
+    return caps
+
+
+def summarize_caps(c: Capabilities) -> str:
+    level = "L0(纯文本)" if not c.vision else ("L2(视觉+坐标)" if (c.grounding_err_px or 99) <= 30 else "L1(视觉+编号)")
+    err = f"{c.grounding_err_px}px" if c.grounding_err_px is not None else "未测"
+    return (f"视觉={'是' if c.vision else '否'}  工具调用={'是' if c.tools else '否'}  坐标格式={c.coord_mode}"
+            f"  定位误差={err}  → 工作级别 {level}，动作编码={'tools' if c.tools else '文本命令'}")
+
+
+def cmd_providers(_: argparse.Namespace) -> None:
+    for k, v in PRESETS.items():
+        have = "✓" if (not v["api_key_env"] or lookup_key(v["api_key_env"])) else " "
+        print(f"{have} {k:12s} {v['base_url']:55s} {v['api_key_env']}")
+    print("\n✓ = 已找到对应的 Key（或本地服务无需 Key）。模型名用 --model 指定。")
+
+
+def cmd_check(a: argparse.Namespace) -> None:
+    from .desktop import CuaDriver, Desktop, front_app, screen_locked
+    d = CuaDriver(permission_mode=a.permission_mode)
+    print("cua-driver:", d.bin if d.available() else "未找到（设置 SKYDIVE_CUA_APP）")
+    d.start()
+    print("daemon: ok  屏幕锁定:", "是" if screen_locked() else "否")
+    desk = Desktop(d)
+    try:
+        obs = desk.observe(0)
+        f = obs.frame
+        print(f"截图: {f.capture_w}x{f.capture_h} → 发送 {f.model_w}x{f.model_h}，{len(f.jpeg) // 1024} KB")
+        print(f"前台: {obs.app} / {obs.window_title!r}，可操作元素 {len(obs.elements)} 个 {obs.note}")
+        pid, name = front_app()
+        print(f"front_app: {name} pid={pid}")
+    finally:
+        desk.close()
+        d.stop()
+
+
+def cmd_probe(a: argparse.Namespace) -> None:
+    client, prof = make_client(a)
+    a.reprobe = True
+    caps = get_caps(client, a, prof, a.width, a.height)
+    print(summarize_caps(caps))
+    for n in caps.notes:
+        print("  ", n)
+
+
+def cmd_run(a: argparse.Namespace) -> None:
+    from .agent import Agent, RunConfig
+    from .desktop import CuaDriver, Desktop, screen_locked
+    client, prof = make_client(a)
+    if screen_locked():
+        raise SystemExit("屏幕已锁定，解锁后再运行。")
+    d = CuaDriver(permission_mode=a.permission_mode)
+    d.start()
+    desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, with_elements=not a.no_elements,
+                   dry_run=a.dry_run, view=a.view)
+    try:
+        caps = get_caps(client, a, prof, 1280, 720)
+        print("== " + summarize_caps(caps))
+        if not caps.vision:
+            print("!! 探测认为该模型不能看图；将只依赖元素编号列表（L0）。")
+        cfg = RunConfig(task=a.task, max_steps=a.steps, use_tools=caps.tools, keep_images=a.keep_images,
+                        keep_frames=a.keep_frames)
+        if a.trace_dir:
+            cfg.trace_dir = os.path.expanduser(a.trace_dir)
+        res = Agent(client, desk, caps, cfg).run()
+        u = res.usage
+        print(f"== {res.status}  {res.steps} 步  {res.seconds:.1f}s  tokens in={u.input} (缓存 {u.cached}) out={u.output}")
+        if res.summary:
+            print("   " + res.summary)
+        print("   轨迹：" + res.trace_path)
+    finally:
+        desk.close()
+        if not a.keep_daemon:
+            d.stop()
+
+
+def add_model_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--profile", help="~/.config/skydive-lite/config.toml 里的 profile 名")
+    p.add_argument("--provider", help="预设：" + ", ".join(PRESETS))
+    p.add_argument("--base-url", help="OpenAI 兼容接口地址（覆盖预设）")
+    p.add_argument("--model", help="模型名")
+    p.add_argument("--api-key-env", help="存放 API Key 的环境变量名")
+    p.add_argument("--extra", help='合并进请求体的 JSON，例如 \'{"thinking":{"type":"disabled"}}\'')
+    p.add_argument("--coord-mode", choices=["pixel", "norm1000", "norm1", "fitted"], help="强制指定坐标格式")
+    p.add_argument("--mode", choices=["auto", "tools", "text"], default=None, help="动作编码：工具调用或文本命令")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="skydive-lite", description="让任意 OpenAI 兼容的视觉模型看屏幕、操作 Mac")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("run", help="执行一个任务")
+    p.add_argument("task")
+    add_model_args(p)
+    p.add_argument("--steps", type=int, default=25)
+    p.add_argument("--max-edge", type=int, default=1280, help="发给模型的截图长边像素")
+    p.add_argument("--min-edge", type=int, default=768, help="窗口截图太小时放大到的长边像素")
+    p.add_argument("--view", choices=["window", "screen"], default="window", help="发给模型的画面：前台窗口或整个屏幕")
+    p.add_argument("--keep-images", type=int, default=2, help="上下文里保留几张截图")
+    p.add_argument("--no-elements", action="store_true", help="不读取 AX 元素列表，纯视觉")
+    p.add_argument("--dry-run", action="store_true", help="只显示动作，不真正执行")
+    p.add_argument("--reprobe", action="store_true", help="忽略缓存，重新做能力探测")
+    p.add_argument("--keep-frames", action="store_true", help="把每步截图存进轨迹目录")
+    p.add_argument("--trace-dir")
+    p.add_argument("--keep-daemon", action="store_true")
+    p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("probe", help="探测模型能力（视觉/工具/坐标格式）")
+    add_model_args(p)
+    p.add_argument("--width", type=int, default=1280)
+    p.add_argument("--height", type=int, default=720)
+    p.set_defaults(fn=cmd_probe)
+
+    p = sub.add_parser("check", help="检查本机环境（不调用模型）")
+    p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
+    p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("providers", help="列出内置的服务商预设")
+    p.set_defaults(fn=cmd_providers)
+
+    a = ap.parse_args(argv)
+    try:
+        a.fn(a)
+    except KeyboardInterrupt:
+        print("\n已中断", file=sys.stderr)
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

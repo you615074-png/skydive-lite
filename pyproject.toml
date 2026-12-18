@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "skydive-lite"
+version = "0.1.0"
+description = "Model-agnostic screen-seeing computer-use agent for macOS (any OpenAI-compatible vision model)."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+skydive-lite = "skydive_lite.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skydive_lite"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+# subprocess return codes are checked by hand; short-lived file reads are fine; the agent loop must survive driver errors
+ignore = ["PLW1510", "SIM115", "BLE001"]
