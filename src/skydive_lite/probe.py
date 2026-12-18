@@ -33,13 +33,15 @@ class ProbeReport:
     log: list[str]
 
 
-def cache_path(base_url: str, model: str, img_w: int, img_h: int) -> str:
-    h = hashlib.sha256(f"{base_url}|{model}|{img_w}x{img_h}".encode()).hexdigest()[:16]
+def cache_path(base_url: str, model: str, img_w: int, img_h: int, codec: str = "auto") -> str:
+    # The coordinate convention a model uses can differ between tool calls and text commands
+    # (DeepSeek: pixels via tools, 0-1000 via text), so the codec is part of the key.
+    h = hashlib.sha256(f"{base_url}|{model}|{img_w}x{img_h}|{codec}".encode()).hexdigest()[:16]
     return os.path.join(CACHE_DIR, h + ".json")
 
 
-def load_cached(base_url: str, model: str, img_w: int, img_h: int) -> Capabilities | None:
-    p = cache_path(base_url, model, img_w, img_h)
+def load_cached(base_url: str, model: str, img_w: int, img_h: int, codec: str = "auto") -> Capabilities | None:
+    p = cache_path(base_url, model, img_w, img_h, codec)
     if os.path.exists(p) and time.time() - os.path.getmtime(p) < CACHE_TTL:
         try:
             return Capabilities.from_json(json.load(open(p)))
@@ -48,9 +50,9 @@ def load_cached(base_url: str, model: str, img_w: int, img_h: int) -> Capabiliti
     return None
 
 
-def save_cached(base_url: str, model: str, img_w: int, img_h: int, caps: Capabilities) -> None:
+def save_cached(base_url: str, model: str, img_w: int, img_h: int, caps: Capabilities, codec: str = "auto") -> None:
     os.makedirs(CACHE_DIR, exist_ok=True)
-    json.dump(caps.to_json(), open(cache_path(base_url, model, img_w, img_h), "w"), ensure_ascii=False, indent=1)
+    json.dump(caps.to_json(), open(cache_path(base_url, model, img_w, img_h, codec), "w"), ensure_ascii=False, indent=1)
 
 
 def _ask(client: OpenAICompat, png: bytes, prompt: str, **kw) -> tuple[str, list]:
@@ -186,7 +188,8 @@ def probe_grounding(client: OpenAICompat, rng: random.Random, img_w: int, img_h:
 
 
 def run_probe(client: OpenAICompat, img_w: int = 1280, img_h: int = 720, seed: int | None = None,
-              verbose: Callable[[str], None] | None = None) -> ProbeReport:
+              verbose: Callable[[str], None] | None = None, codec: str = "auto") -> ProbeReport:
+    """codec: "auto" (tools if supported), "tools" or "text" — grounding is measured with that codec."""
     rng = random.Random(seed)
     log_lines: list[str] = []
 
@@ -200,7 +203,8 @@ def run_probe(client: OpenAICompat, img_w: int = 1280, img_h: int = 720, seed: i
     tools, n2 = probe_tools(client, log)
     calls = n1 + n2
     if vision:
-        caps, n3 = probe_grounding(client, rng, img_w, img_h, log, use_tools=tools)
+        use_tools = tools if codec == "auto" else (codec == "tools" and tools)
+        caps, n3 = probe_grounding(client, rng, img_w, img_h, log, use_tools=use_tools)
         calls += n3
     else:
         caps = Capabilities()

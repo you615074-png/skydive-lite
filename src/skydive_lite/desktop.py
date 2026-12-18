@@ -10,7 +10,7 @@ import tempfile
 import time
 from typing import Any
 
-from . import coords
+from . import coords, native
 from .imaging import changed_pixels, crop_png, png_size, thumbnail, to_model_jpeg
 from .types import Action, Capabilities, Element, Frame, Observation, Target
 
@@ -23,7 +23,16 @@ ACTIONABLE_ROLES = {
     "AXCell", "AXRow", "AXSlider", "AXIncrementor", "AXDisclosureTriangle", "AXSegmentedControl", "AXImage",
     "AXStaticText", "AXColorWell", "AXDockItem", "AXOutlineRow",
 }
-SKIP_APPS = {"Cua Driver", "CuaDriver", "Window Server", "Dock", "CursorUIViewService", "universalAccessAuthWarn"}
+SKIP_APPS = {"Cua Driver", "CuaDriver", "Window Server", "Dock", "CursorUIViewService", "universalAccessAuthWarn",
+             "Control Center", "Notification Center", "SystemUIServer", "Spotlight", "TextInputMenuAgent"}
+# Processes that draw macOS permission / authentication prompts. The agent must never answer these.
+SYSTEM_PROMPT_APPS = {"UserNotificationCenter", "universalAccessAuthWarn", "SecurityAgent", "coreautha",
+                      "CoreServicesUIAgent", "tccd", "LocalAuthenticationRemoteService", "Captive Network Assistant"}
+# Out-of-process panels that belong to the front app (sandboxed open/save dialogs)
+PANEL_HINTS = ("Open and Save Panel", "openAndSavePanel", "QuickLookUIService")
+# Seconds to wait after the last action of a turn before observing again (by action kind).
+SETTLE_AFTER = {"click": 0.12, "double_click": 0.2, "right_click": 0.2, "key": 0.1, "type": 0.1, "scroll": 0.2,
+                "drag": 0.2, "open_app": 0.5, "wait": 0.0}
 CHANGED_MIN_PIXELS = 2   # thumbnail pixels that must differ before we call the screen "changed"
 
 
@@ -158,8 +167,9 @@ class Desktop:
     """
 
     def __init__(self, driver: CuaDriver, max_edge: int = 1280, min_edge: int = 768, with_elements: bool = True,
-                 dry_run: bool = False, view: str = "window"):
+                 dry_run: bool = False, view: str = "window", use_native: bool = True):
         self.d = driver
+        self.native = use_native
         self.max_edge, self.min_edge = max_edge, min_edge
         self.with_elements = with_elements
         self.dry_run = dry_run
@@ -167,6 +177,7 @@ class Desktop:
         self._tmp = tempfile.mkdtemp(prefix="skydive-")
         self._last_key: tuple[bytes, tuple[int, int, int, int]] | None = None
         self._cursor_hidden = False
+        self._last_win: int | None = None
         self.points_w = 0.0     # logical width of the main display, in points
         self.screen_px = (0, 0)  # full capture size in pixels
         self.scale = 1.0
@@ -222,50 +233,140 @@ class Desktop:
                      thumb=thumbnail(src), offset_x=ox, offset_y=oy, region=kind)
 
     def front_window(self, pid: int) -> dict[str, Any] | None:
+        """The window the user is looking at: topmost normal window of the front app, or a panel above it."""
+        ws = native.windows_front_to_back()
+        if ws:
+            normal = [w for w in ws if w.get("layer") == 0 and w.get("app_name") not in SKIP_APPS
+                      and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60]
+            mine = [w for w in normal if w.get("pid") == pid]
+            if normal and mine and normal[0] is not mine[0] and any(h in normal[0]["app_name"] for h in PANEL_HINTS):
+                return normal[0]         # e.g. a sandboxed app's Save panel, owned by a helper process
+            if mine:
+                return mine[0]
+            return None
+        # fallback: cua-driver's list (z_index is not always reliable; see docs/STATUS.md)
         ws = self.d.call("list_windows", {}).get("windows", [])
         mine = [w for w in ws if w.get("pid") == pid and w.get("is_on_screen") and w.get("layer") == 0
                 and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60 and w.get("app_name") not in SKIP_APPS]
-        return max(mine, key=lambda w: w.get("z_index", 0)) if mine else None
+        return max(mine, key=lambda w: w.get("z_index") or 0) if mine else None
 
-    def observe(self, step: int) -> Observation:
+    def system_prompt_window(self) -> str:
+        """Name of a process showing a macOS permission/authentication prompt *in front*, else ''.
+
+        Only prompts stacked above the first ordinary app window count: macOS keeps stale, fully occluded
+        prompt windows around (seen in testing: a 'Screen Recording' window behind every app).
+        """
+        for w in native.windows_front_to_back():
+            name = w.get("app_name")
+            big = w["bounds"]["width"] >= 120 and w["bounds"]["height"] >= 60
+            if name in SYSTEM_PROMPT_APPS and big and w.get("alpha", 1.0) > 0.05:
+                return name
+            if w.get("layer") == 0 and name not in SKIP_APPS and big:
+                return ""          # reached a normal app window: anything below it is hidden
+        return ""
+
+    def observe(self, step: int, _retry: bool = True) -> Observation:
         pid, app = front_app()
         try:
             win = self.front_window(pid) if pid else None
         except DriverError:
             win = None
-        frame = self.screenshot(win["bounds"] if (win and self.view == "window") else None)
+        raw: list[dict[str, Any]] = []
+        note = ""
+        if self.with_elements and win:
+            try:
+                raw = self._elements_for(win, pid)
+            except (DriverError, subprocess.TimeoutExpired) as e:
+                note = f"(读取控件失败：{str(e)[:120]})"
+        wid = (win or {}).get("window_id")
+        switched = self._last_win is not None and wid != self._last_win
+        self._last_win = wid
+        region = win["bounds"] if (win and self.view == "window") else None
+        frame = self.screenshot(region)
+        if switched:
+            # a window just opened / switched: macOS animates it, so wait until two captures agree (<= ~1.2 s)
+            for _ in range(4):
+                time.sleep(0.2)
+                again = self.screenshot(region)
+                stable = changed_pixels(again.thumb, frame.thumb) < CHANGED_MIN_PIXELS
+                frame = again
+                if stable:
+                    break
+        live = {w.get("window_id") for w in native.windows_front_to_back()} if _retry and wid is not None else set()
+        if live and wid not in live:
+            time.sleep(0.25)        # the window closed while we were capturing it: look again
+            return self.observe(step, _retry=False)
         geom = (frame.offset_x, frame.offset_y, frame.capture_w, frame.capture_h)
         changed = self._last_key is None or geom != self._last_key[1] or \
             changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         self._last_key = (frame.thumb, geom)
+        if win is None and app:
+            note = (note + " " if note else "") + (f"（前台应用「{app}」当前没有可见窗口，下面是整个屏幕的截图。"
+                                                   "要使用某个应用请先用 open_app 打开或切换，不要去点别的窗口。）")
         obs = Observation(step=step, frame=frame, app=app, changed=changed,
-                          window_title=(win or {}).get("title") or "")
-        if self.with_elements and pid and win:
-            try:
-                st = self.d.call("get_window_state", {"pid": pid, "window_id": win["window_id"],
-                                                      "include_screenshot": False, "max_elements": 800,
-                                                      "session": self.d.session}, timeout=30)
-                sw, sh = self.screen_px
-                obs.elements = select_elements(st.get("elements", []), self.pt_to_px, sw, sh, pid)
-            except (DriverError, subprocess.TimeoutExpired) as e:
-                obs.note = f"(读取控件失败：{str(e)[:120]})"
+                          window_title=(win or {}).get("title") or "", note=note)
+        obs.system_prompt = self.system_prompt_window()
+        if raw:
+            sw, sh = self.screen_px
+            obs.elements = select_elements(raw, self.pt_to_px, sw, sh, win.get("pid") or pid)  # type: ignore[union-attr]
         return obs
 
-    def wait_settle(self, max_s: float = 1.5, interval: float = 0.15) -> None:
-        """Wait until two consecutive cheap screenshots hash the same, or max_s passes."""
-        t0 = time.time()
-        prev = None
-        while time.time() - t0 < max_s:
-            png = os.path.join(self._tmp, "settle.png")
-            try:
-                self.d.call("get_desktop_state", {"screenshot_out_file": png, "session": self.d.session}, timeout=10)
-                h = thumbnail(png, 96, 60)
-            except (DriverError, RuntimeError, subprocess.TimeoutExpired):
-                return
-            if prev is not None and changed_pixels(h, prev) == 0:
-                return
-            prev = h
-            time.sleep(interval)
+    def _elements_for(self, win: dict[str, Any], pid: int) -> list[dict[str, Any]]:
+        """AX elements of `win`. Sheets (save dialogs etc.) are separate CG windows but live inside their parent's
+        AX tree, so cua-driver returns nothing for them; then read the parent and keep what lies on the sheet."""
+        wpid = win.get("pid") or pid
+        st = self._window_state(wpid, win["window_id"])
+        if st.get("elements") or not str(st.get("degraded_reason", "")).startswith("ax_window_unresolved"):
+            return st.get("elements", [])
+        b = win["bounds"]
+        cx, cy = b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
+        for w in native.windows_front_to_back():
+            wb = w["bounds"]
+            if (w.get("pid") == wpid and w.get("layer") == 0 and w.get("window_id") != win["window_id"]
+                    and wb["x"] <= cx <= wb["x"] + wb["width"] and wb["y"] <= cy <= wb["y"] + wb["height"]):
+                parent = self._window_state(wpid, w["window_id"]).get("elements", [])
+                return [e for e in parent if e.get("frame") and _inside(e["frame"], b)
+                        and float(e["frame"]["w"]) <= b["width"] and float(e["frame"]["h"]) <= b["height"]]
+        return []
+
+    def _window_state(self, pid: int, window_id: int) -> dict[str, Any]:
+        args = {"pid": pid, "window_id": window_id, "include_screenshot": False, "max_elements": 800,
+                "session": self.d.session}
+        try:
+            return self.d.call("get_window_state", args, timeout=30)
+        except DriverError as e:
+            m = re.search(r"owner_pid\D{0,5}(\d+)", str(e))
+            if not m:
+                raise
+            args["pid"] = int(m.group(1))     # window belongs to a helper process (open/save panel)
+            return self.d.call("get_window_state", args, timeout=30)
+
+    def settle(self, last: Action | None) -> None:
+        """Short, action-dependent pause before the next observation (replaces a fixed settle wait)."""
+        d = SETTLE_AFTER.get(last.kind, 0.15) if last else 0.0
+        if last and last.kind == "type" and last.submit:
+            d = 0.6
+        if last and last.kind == "key" and (last.text or "").lower() in ("return", "enter"):
+            d = 0.5
+        if d:
+            time.sleep(d)
+
+    def zoom(self, obs: Observation, target: Target, caps: Capabilities, frac: float = 0.3) -> Frame | None:
+        """Crop the last full screenshot around the model's point and upscale it (two-stage grounding)."""
+        f = obs.frame
+        png = os.path.join(self._tmp, "desk.png")
+        if f is None or not os.path.exists(png):
+            return None
+        cx, cy, _ = self.resolve(target, obs, caps)
+        size = max(240, round(min(f.capture_w, f.capture_h) * frac))
+        size = min(size, f.capture_w, f.capture_h)
+        x0 = min(max(cx - size // 2, f.offset_x), f.offset_x + f.capture_w - size)
+        y0 = min(max(cy - size // 2, f.offset_y), f.offset_y + f.capture_h - size)
+        out = os.path.join(self._tmp, "zoom.png")
+        crop_png(png, out, x0, y0, size, size)
+        jpeg, mw, mh = to_model_jpeg(out, self.max_edge, min_edge=768)
+        return Frame(jpeg=jpeg, capture_w=size, capture_h=size, model_w=mw, model_h=mh, scale=self.scale,
+                     thumb=b"", offset_x=x0, offset_y=y0, region="zoom")
 
     # ------------------------------------------------------------- act
     def open_app(self, name: str) -> dict[str, Any]:
@@ -307,9 +408,15 @@ class Desktop:
             return cx, cy, f"屏幕({cx},{cy})"
         raise coords.OutOfBounds("没有可用的目标")
 
+    def _pt(self, x: int, y: int) -> tuple[float, float]:
+        """capture pixels -> global points (CGEvent space)."""
+        f = self.pt_to_px or 1.0
+        return x / f, y / f
+
     def act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
         desk = {"kind": "desktop", "display_id": "primary"}
         s = self.d.session
+        fast = self.native and native.available()
         if a.kind in ("done", "fail"):
             return {"ok": True}
         if a.kind == "wait":
@@ -320,27 +427,32 @@ class Desktop:
                 return {"ok": True, "dry_run": f"open {a.text}"}
             return self.open_app(a.text or "")
         if a.kind == "key":
-            parts = [p.strip().lower() for p in (a.text or "").replace(" ", "").split("+") if p.strip()]
-            alias = {"command": "cmd", "⌘": "cmd", "control": "ctrl", "alt": "option", "opt": "option",
-                     "enter": "return", "esc": "escape", "del": "delete", "backspace": "delete"}
-            parts = [alias.get(p, p) for p in parts]
-            mods = [p for p in parts if p in ("cmd", "shift", "option", "ctrl", "fn")]
-            keys = [p for p in parts if p not in mods]
-            if len(keys) != 1:
-                return {"ok": False, "error": f"无法识别的按键组合 {a.text!r}"}
+            try:
+                mods, key = native.parse_combo(a.text or "")
+            except ValueError as e:
+                return {"ok": False, "error": str(e)}
             if self.dry_run:
                 return {"ok": True, "dry_run": a.describe()}
-            r = self.d.call("press_key", {"key": keys[0], "modifiers": mods, "scope": "desktop",
+            if fast:
+                try:
+                    native.key(a.text or "")
+                    return {"ok": True, "via": "native"}
+                except ValueError:
+                    pass              # unknown key name: let cua-driver try its own vocabulary
+            r = self.d.call("press_key", {"key": key, "modifiers": mods, "scope": "desktop",
                                           "delivery_mode": "foreground", "session": s})
-            return {"ok": True, "driver": _brief(r)}
+            return _checked(r)
         if a.kind == "drag":
             x1, y1, d1 = self.resolve(a.target, obs, caps)    # type: ignore[arg-type]
             x2, y2, d2 = self.resolve(a.target2, obs, caps)   # type: ignore[arg-type]
             if self.dry_run:
                 return {"ok": True, "dry_run": f"drag {d1} -> {d2}"}
+            if fast:
+                native.drag(*self._pt(x1, y1), *self._pt(x2, y2))
+                return {"ok": True, "target": f"{d1} -> {d2}", "via": "native"}
             r = self.d.call("drag", {"from_x": x1, "from_y": y1, "to_x": x2, "to_y": y2, "scope": "desktop",
                                      "delivery_mode": "foreground", "session": s})
-            return {"ok": True, "target": f"{d1} -> {d2}", "driver": _brief(r)}
+            return {**_checked(r), "target": f"{d1} -> {d2}"}
         if a.kind == "scroll":
             if a.target is not None:
                 x, y, desc = self.resolve(a.target, obs, caps)
@@ -349,34 +461,68 @@ class Desktop:
                 x, y, desc = (f.offset_x + f.capture_w // 2, f.offset_y + f.capture_h // 2, "画面中央") if f else (0, 0, "")
             if self.dry_run:
                 return {"ok": True, "dry_run": f"scroll {desc} {a.direction}"}
+            if fast:
+                native.scroll(*self._pt(x, y), a.direction or "down", a.amount or 3)
+                return {"ok": True, "target": desc, "via": "native"}
             r = self.d.call("scroll", {"x": x, "y": y, "direction": a.direction, "amount": a.amount or 3,
                                        "scope": "desktop", "session": s})
-            return {"ok": True, "target": desc, "driver": _brief(r)}
+            return {**_checked(r), "target": desc}
         if a.kind in ("click", "double_click", "right_click", "type"):
             desc = ""
+            if a.kind == "type" and a.target is not None and a.target.is_element:
+                el = obs.element(a.target.element)  # type: ignore[arg-type]
+                if el is not None and el.role == "AXSecureTextField":
+                    return {"ok": False, "error": "这是密码框：密码必须由用户本人输入，请调用 fail 说明需要用户输入密码"}
             if a.target is not None:
                 x, y, desc = self.resolve(a.target, obs, caps)
                 if self.dry_run:
                     return {"ok": True, "dry_run": f"{a.kind} {desc}"}
-                args = {"x": x, "y": y, "target": desk, "delivery_mode": "foreground", "session": s,
-                        "count": 2 if a.kind == "double_click" else 1}
-                if a.kind == "right_click":
-                    args["button"] = "right"
-                self.d.call("click", args)
+                count = 2 if a.kind == "double_click" else 1
+                button = "right" if a.kind == "right_click" else "left"
+                if fast:
+                    native.click(*self._pt(x, y), button=button, count=count)
+                else:
+                    args = {"x": x, "y": y, "target": desk, "delivery_mode": "foreground", "session": s,
+                            "count": count}
+                    if button == "right":
+                        args["button"] = "right"
+                    r = _checked(self.d.call("click", args))
+                    if not r["ok"]:
+                        return {**r, "target": desc}
             if a.kind != "type":
-                return {"ok": True, "target": desc}
+                return {"ok": True, "target": desc, **({"via": "native"} if fast else {})}
             if self.dry_run:
                 return {"ok": True, "dry_run": f"type {a.text!r}"}
             if a.target is not None:
-                time.sleep(0.15)
-            r = self.d.call("type_text", {"text": a.text or "", "scope": "desktop", "delivery_mode": "foreground",
-                                          "session": s})
+                time.sleep(0.12)
+            r = _checked(self.d.call("type_text", {"text": a.text or "", "scope": "desktop",
+                                                   "delivery_mode": "foreground", "session": s}))
+            if not r["ok"]:
+                return {**r, "target": desc}
             if a.submit:
-                time.sleep(0.1)
-                self.d.call("press_key", {"key": "return", "scope": "desktop", "delivery_mode": "foreground",
-                                          "session": s})
-            return {"ok": True, "target": desc, "driver": _brief(r)}
+                time.sleep(0.08)
+                if fast:
+                    native.key("return")
+                else:
+                    self.d.call("press_key", {"key": "return", "scope": "desktop", "delivery_mode": "foreground",
+                                              "session": s})
+            return {"ok": True, "target": desc}
         return {"ok": False, "error": f"不支持的动作 {a.kind}"}
+
+
+def _inside(f: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Centre of AX frame f (x,y,w,h in points) lies within window bounds b."""
+    x, y = float(f["x"]) + float(f["w"]) / 2, float(f["y"]) + float(f["h"]) / 2
+    return b["x"] <= x <= b["x"] + b["width"] and b["y"] <= y <= b["y"] + b["height"]
+
+
+def _checked(r: dict[str, Any]) -> dict[str, Any]:
+    """cua-driver reports refused / failed deliveries in the payload, not the exit code."""
+    b = _brief(r)
+    eff = str(b.get("effect", "")).lower()
+    if b.get("error") or eff in ("refused", "failed", "blocked", "denied"):
+        return {"ok": False, "error": f"驱动拒绝了这个动作：{json.dumps(b, ensure_ascii=False)[:200]}", "driver": b}
+    return {"ok": True, "driver": b}
 
 
 def _brief(r: dict[str, Any]) -> dict[str, Any]:

@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import re
 
@@ -10,7 +11,7 @@ from skydive_lite.desktop import select_elements
 from skydive_lite.imaging import Canvas, png_size
 from skydive_lite.probe import probe_grounding
 from skydive_lite.providers import ChatResult, parse_usage
-from skydive_lite.types import Action, Capabilities, Frame, Observation, Target, Usage
+from skydive_lite.types import Action, Capabilities, Element, Frame, Observation, Target, Usage
 
 # ------------------------------------------------------------------ coords
 
@@ -220,7 +221,7 @@ class FakeEnv:
         self.acted.append(a.describe())
         return {"ok": True}
 
-    def wait_settle(self, max_s=1.5, interval=0.15):
+    def settle(self, last):
         pass
 
 
@@ -347,3 +348,171 @@ def test_change_detection_sees_small_digit_change(tmp_path):
     ta, tb = thumbnail(str(pa)), thumbnail(str(pb))
     assert changed_pixels(ta, ta) == 0
     assert changed_pixels(ta, tb) >= 2
+
+
+# ------------------------------------------------------------------ fixes from the independent evaluation
+
+def test_parse_combo_handles_symbols():
+    from skydive_lite.native import parse_combo
+    assert parse_combo("+") == ([], "+")
+    assert parse_combo("cmd++") == (["cmd"], "+")
+    assert parse_combo("cmd+=") == (["cmd"], "=")
+    assert parse_combo("Command+Shift+T") == (["cmd", "shift"], "t")
+    assert parse_combo("enter") == ([], "return")
+    with pytest.raises(ValueError):
+        parse_combo("cmd+shift")
+
+
+def test_line_protocol_accepts_symbol_keys():
+    assert decode_line("key cmd+=").text == "cmd+="
+    assert decode_line("key +").text == "+"
+    assert decode_line("key =").text == "="
+
+
+def test_driver_refusal_is_a_failure():
+    from skydive_lite.desktop import _checked
+    assert _checked({"route": "ax", "effect": "refused"})["ok"] is False
+    assert _checked({"error": "boom"})["ok"] is False
+    assert _checked({"route": "global_input", "effect": "unverifiable"})["ok"] is True
+
+
+def test_front_window_uses_true_stacking_order(monkeypatch):
+    from skydive_lite import desktop as dmod
+    wins = [
+        {"window_id": 1, "pid": 9, "app_name": "Window Server", "layer": 24, "bounds": _b(0, 0, 1920, 30)},
+        {"window_id": 12025, "pid": 50, "app_name": "Safari", "title": "front", "layer": 0, "bounds": _b(0, 0, 900, 700)},
+        {"window_id": 11950, "pid": 50, "app_name": "Safari", "title": "back", "layer": 0, "bounds": _b(50, 50, 900, 700)},
+    ]
+    monkeypatch.setattr(dmod.native, "windows_front_to_back", lambda: wins)
+    desk = dmod.Desktop.__new__(dmod.Desktop)
+    assert desk.front_window(50)["window_id"] == 12025      # cua's z_index picked 11950 here
+
+
+def test_front_window_prefers_out_of_process_save_panel(monkeypatch):
+    from skydive_lite import desktop as dmod
+    wins = [
+        {"window_id": 7, "pid": 77, "app_name": "Open and Save Panel Service (TextEdit)", "layer": 0,
+         "bounds": _b(100, 100, 600, 400)},
+        {"window_id": 5, "pid": 50, "app_name": "TextEdit", "layer": 0, "bounds": _b(0, 0, 900, 700)},
+    ]
+    monkeypatch.setattr(dmod.native, "windows_front_to_back", lambda: wins)
+    desk = dmod.Desktop.__new__(dmod.Desktop)
+    assert desk.front_window(50)["window_id"] == 7
+
+
+def test_system_prompt_window_detected(monkeypatch):
+    from skydive_lite import desktop as dmod
+    wins = [{"window_id": 3, "pid": 4, "app_name": "UserNotificationCenter", "layer": 2147483631,
+             "bounds": _b(700, 300, 260, 300)}]
+    monkeypatch.setattr(dmod.native, "windows_front_to_back", lambda: wins)
+    desk = dmod.Desktop.__new__(dmod.Desktop)
+    assert desk.system_prompt_window() == "UserNotificationCenter"
+    # a stale prompt hidden behind normal app windows does not count
+    hidden = [{"window_id": 5, "pid": 50, "app_name": "Calculator", "layer": 0, "bounds": _b(500, 500, 450, 400)},
+              {"window_id": 9, "pid": 4, "app_name": "universalAccessAuthWarn", "layer": 0,
+               "bounds": _b(700, 200, 460, 180)}]
+    monkeypatch.setattr(dmod.native, "windows_front_to_back", lambda: hidden)
+    assert desk.system_prompt_window() == ""
+
+
+def _b(x, y, w, h):
+    return {"x": x, "y": y, "width": w, "height": h}
+
+
+def test_guard_detects_captcha_payment_and_system_prompt():
+    from skydive_lite.guard import detect_blocker
+    base = {"step": 0, "frame": None}
+    assert "系统权限" in detect_blocker(Observation(**base, system_prompt="UserNotificationCenter"))
+    assert "验证" in detect_blocker(Observation(**base, window_title="百度安全验证"))
+    el = Element(idx=1, role="AXTextField", label="Card number", value=None, frame=(0, 0, 10, 10))
+    assert "支付" in detect_blocker(Observation(**base, elements=[el]))
+    ok = Element(idx=1, role="AXButton", label="7", value=None, frame=(0, 0, 10, 10))
+    assert detect_blocker(Observation(**base, elements=[ok], window_title="Calculator")) == ""
+
+
+def test_agent_stops_for_user_on_system_prompt(tmp_path):
+    class PromptEnv(FakeEnv):
+        def observe(self, step):
+            o = super().observe(step)
+            o.system_prompt = "UserNotificationCenter"
+            return o
+    brain = ScriptBrain([])
+    env = PromptEnv()
+    res = Agent(brain, env, Capabilities(vision=True), RunConfig(task="t", trace_dir=str(tmp_path)),
+                log=lambda s: None).run()
+    assert res.status == "needs_user" and env.acted == [] and brain.requests == []
+
+
+def test_done_after_actions_requires_a_fresh_look(tmp_path):
+    replies = [
+        ChatResult("", [_tc("click", {"element": 1}, 1), _tc("done", {"summary": "early"}, 2)], Usage(), 0,
+                   raw_message={"content": None}),
+        ChatResult("", [_tc("done", {"summary": "checked"}, 3)], Usage(), 0, raw_message={"content": None}),
+    ]
+    brain, env = ScriptBrain(replies), FakeEnv()
+    res = Agent(brain, env, Capabilities(vision=True, tools=True),
+                RunConfig(task="t", use_tools=True, trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert res.status == "done" and res.summary == "checked" and res.steps == 2
+    assert env.acted == ["click #1"]
+    assert "未接受" in json.dumps(brain.requests[1], ensure_ascii=False)
+
+
+def test_text_mode_reports_truncated_actions(tmp_path):
+    many = "\n".join(f"click #{i}" for i in range(1, 6))
+    replies = [ChatResult(many, [], Usage(), 0, raw_message={"content": many}),
+               ChatResult('done "x"', [], Usage(), 0, raw_message={"content": 'done "x"'})]
+    brain, env = ScriptBrain(replies), FakeEnv()
+    Agent(brain, env, Capabilities(vision=True), RunConfig(task="t", use_tools=False, max_actions_per_turn=3,
+          trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert env.acted == ["click #1", "click #2", "click #3"]
+    fb = json.dumps(brain.requests[1], ensure_ascii=False)
+    assert "未执行" in fb and "click #4" in fb and "click #5" in fb
+
+
+def test_no_progress_loop_is_detected(tmp_path):
+    same = "click #8"
+    replies = [ChatResult(same, [], Usage(), 0, raw_message={"content": same}) for _ in range(6)]
+    brain, env = ScriptBrain(replies), FakeEnv()    # FakeEnv never changes: the click has no effect
+    res = Agent(brain, env, Capabilities(vision=True), RunConfig(task="t", use_tools=False, max_steps=10,
+                trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert res.status == "stuck" and len(env.acted) == 3
+    assert "换一种方法" in json.dumps(brain.requests[2], ensure_ascii=False)
+
+
+def test_refine_replaces_point_with_zoomed_answer(tmp_path):
+    crop = Frame(jpeg=b"\xff\xd8z", capture_w=300, capture_h=300, model_w=768, model_h=768, offset_x=100,
+                 offset_y=200, region="zoom")
+
+    class ZoomEnv(FakeEnv):
+        def __init__(self):
+            super().__init__()
+            self.frames = []
+
+        def observe(self, step):
+            o = super().observe(step)
+            o.frame = dataclasses.replace(o.frame, region="screen")
+            o.step = step
+            return o
+
+        def zoom(self, obs, target, caps):
+            return crop
+
+        def act(self, a, obs, caps):
+            self.frames.append(obs.frame.region)
+            return super().act(a, obs, caps)
+    replies = [
+        ChatResult("点 8", [_tc("click", {"x": 10, "y": 10}, 1)], Usage(), 0, raw_message={"content": "点 8"}),
+        ChatResult("", [_tc("click", {"x": 384, "y": 384}, 2)], Usage(), 0, raw_message={"content": None}),
+        ChatResult("", [_tc("done", {"summary": "ok"}, 3)], Usage(), 0, raw_message={"content": None}),
+    ]
+    env = ZoomEnv()
+    res = Agent(ScriptBrain(replies), env, Capabilities(vision=True, tools=True),
+                RunConfig(task="t", use_tools=True, trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert res.status == "done"
+    assert env.acted == ["click @384,384"] and env.frames == ["zoom"]
+    assert coords.raw_to_capture(384, 384, Capabilities(), crop) == (250, 350)
+
+
+def test_caps_cache_is_keyed_by_codec():
+    from skydive_lite.probe import cache_path
+    assert cache_path("u", "m", 1280, 720, "tools") != cache_path("u", "m", 1280, 720, "text")

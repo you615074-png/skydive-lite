@@ -55,20 +55,20 @@ def make_client(a: argparse.Namespace) -> tuple[OpenAICompat, dict[str, Any]]:
 
 def get_caps(client: OpenAICompat, a: argparse.Namespace, prof: dict[str, Any], img_w: int, img_h: int) -> Capabilities:
     from .probe import load_cached, run_probe, save_cached
-    caps = None if getattr(a, "reprobe", False) else load_cached(client.base_url, client.model, img_w, img_h)
+    codec = getattr(a, "mode", None) or prof.get("mode") or "auto"
+    caps = None if getattr(a, "reprobe", False) else load_cached(client.base_url, client.model, img_w, img_h, codec)
     if caps is None:
-        print(f"== 能力探测：{client.model} @ {client.base_url}（约 7 次请求）")
-        rep = run_probe(client, img_w, img_h, verbose=lambda s: print("   " + s))
+        print(f"== 能力探测：{client.model} @ {client.base_url}，动作编码={codec}（约 7 次请求）")
+        rep = run_probe(client, img_w, img_h, verbose=lambda s: print("   " + s), codec=codec)
         caps = rep.caps
-        save_cached(client.base_url, client.model, img_w, img_h, caps)
+        save_cached(client.base_url, client.model, img_w, img_h, caps, codec)
         print(f"   用时 {rep.seconds:.1f}s，{rep.calls} 次请求")
     # explicit overrides win over the probe
     if getattr(a, "coord_mode", None) or prof.get("coord_mode"):
         caps.coord_mode = a.coord_mode or prof["coord_mode"]
-    tools_pref = getattr(a, "mode", None) or prof.get("mode") or "auto"
-    if tools_pref == "tools":
+    if codec == "tools":
         caps.tools = True
-    elif tools_pref == "text":
+    elif codec == "text":
         caps.tools = False
     return caps
 
@@ -92,7 +92,9 @@ def cmd_check(a: argparse.Namespace) -> None:
     d = CuaDriver(permission_mode=a.permission_mode)
     print("cua-driver:", d.bin if d.available() else "未找到（设置 SKYDIVE_CUA_APP）")
     d.start()
-    print("daemon: ok  屏幕锁定:", "是" if screen_locked() else "否")
+    from . import native
+    print("daemon: ok  屏幕锁定:", "是" if screen_locked() else "否",
+          " 原生输入:", "可用" if native.available() else "不可用（终端缺少辅助功能权限，将退回 cua-driver）")
     desk = Desktop(d)
     try:
         obs = desk.observe(0)
@@ -123,15 +125,20 @@ def cmd_run(a: argparse.Namespace) -> None:
         raise SystemExit("屏幕已锁定，解锁后再运行。")
     d = CuaDriver(permission_mode=a.permission_mode)
     d.start()
+    from . import native
     desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, with_elements=not a.no_elements,
-                   dry_run=a.dry_run, view=a.view)
+                   dry_run=a.dry_run, view=a.view, use_native=not a.no_native)
+    if not a.no_native and not native.available():
+        print("!! 当前终端没有“辅助功能”权限，无法直接发送鼠标键盘事件，退回 cua-driver（每次点击约 1.5 秒）。")
+    if a.view == "screen":
+        print("!! 整屏模式：屏幕上所有窗口的内容都会发送给模型服务商。")
     try:
         caps = get_caps(client, a, prof, 1280, 720)
         print("== " + summarize_caps(caps))
         if not caps.vision:
             print("!! 探测认为该模型不能看图；将只依赖元素编号列表（L0）。")
         cfg = RunConfig(task=a.task, max_steps=a.steps, use_tools=caps.tools, keep_images=a.keep_images,
-                        keep_frames=a.keep_frames)
+                        keep_frames=a.keep_frames, refine=a.refine, guard=not a.no_guard)
         if a.trace_dir:
             cfg.trace_dir = os.path.expanduser(a.trace_dir)
         res = Agent(client, desk, caps, cfg).run()
@@ -176,6 +183,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--trace-dir")
     p.add_argument("--keep-daemon", action="store_true")
     p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
+    p.add_argument("--refine", choices=["auto", "on", "off"], default="auto",
+                   help="坐标点击前放大局部再定位一次：auto=仅整屏模式")
+    p.add_argument("--no-native", action="store_true", help="不直接发系统输入事件，全部走 cua-driver（慢）")
+    p.add_argument("--no-guard", action="store_true", help="关闭系统弹窗/验证码/支付页面的自动停止（不建议）")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("probe", help="探测模型能力（视觉/工具/坐标格式）")

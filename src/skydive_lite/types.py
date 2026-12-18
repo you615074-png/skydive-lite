@@ -105,6 +105,7 @@ class Observation:
     window_title: str = ""
     changed: bool = True
     note: str = ""
+    system_prompt: str = ""      # process name of an on-screen macOS permission/auth prompt, if any
 
     def element(self, idx: int) -> Element | None:
         for e in self.elements:

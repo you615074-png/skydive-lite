@@ -157,7 +157,7 @@ LINE_PROTOCOL_HELP = """每行一条命令，只写命令本身：
   click @640,300       单击截图坐标 (640,300)
   click #12 x2         双击；click #12 right 右键
   type #3 "北京天气" enter   点击 #3 后输入文字并回车（#3 和 enter 都可省略）
-  key cmd+s            按键/快捷键（return, escape, tab, space, up, down, cmd+a ...）
+  key cmd+s            按键/快捷键（return, escape, tab, space, up, down, cmd+a, =, + ...）
   scroll #5 down 3     在 #5 处向下滚 3 格（目标可省略）
   drag #4 -> @800,200  拖拽
   open "Safari"        打开/切换应用
@@ -199,7 +199,7 @@ def _string_arg(rest: str) -> tuple[str, str]:
 
 _CLICK = re.compile(r"^(click|double_click|right_click|tap)\s+" + _tgt_re("a") + r"(?:\s+(?P<mod>x2|right|double))?\s*$", re.IGNORECASE)
 _TYPE = re.compile(r"^type(?:\s+" + _tgt_re("a") + r")?\s+(?P<rest>.+)$", re.IGNORECASE)
-_KEY = re.compile(r"^(?:key|press|hotkey)\s+(?P<combo>[\w+\-]+)\s*$", re.IGNORECASE)
+_KEY = re.compile(r"^(?:key|press|hotkey)\s+(?P<combo>\S+)\s*$", re.IGNORECASE)
 _SCROLL = re.compile(r"^scroll(?:\s+" + _tgt_re("a") + r")?\s+(?P<dir>up|down|left|right)(?:\s+(?P<n>\d+))?\s*$", re.IGNORECASE)
 _DRAG = re.compile(r"^drag\s+" + _tgt_re("a") + r"\s*(?:->|→|to)\s*" + _tgt_re("b") + r"\s*$", re.IGNORECASE)
 _OPEN = re.compile(r"^(?:open|open_app|launch)\s+(?P<rest>.+)$", re.IGNORECASE)
