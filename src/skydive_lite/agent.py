@@ -13,10 +13,16 @@ from typing import Any, Protocol
 from .codec import LINE_PROTOCOL_HELP, TOOL_SPECS, DecodeError, coord_sentence, decode_text, decode_tool_call
 from .coords import OutOfBounds
 from .guard import detect_blocker
-from .providers import ChatResult, ProviderError, image_part
+from .intent import is_stop
+from .providers import ChatResult, ProviderError, StreamAborted, image_part
 from .types import Action, Capabilities, Observation, Usage
 
 RUNS_DIR = os.path.expanduser("~/.local/state/skydive-lite/runs")
+
+
+class Inbox(Protocol):
+    def pending(self) -> bool: ...
+    def drain(self) -> list[str]: ...
 
 
 class Brain(Protocol):
@@ -43,6 +49,7 @@ class RunConfig:
     keep_frames: bool = False
     refine: str = "auto"            # zoom-in second look for coordinate clicks: auto (screen view only) | on | off
     guard: bool = True              # stop on system permission prompts, captchas, payment pages
+    stream: bool = True             # tools mode: execute each tool call as soon as it has streamed in
 
 
 @dataclass
@@ -72,7 +79,8 @@ def system_prompt(caps: Capabilities, use_tools: bool, w: int, h: int, max_actio
    遇到系统权限弹窗（“允许/不允许”）、验证码或人机验证、需要输入密码、付款或提交订单时，不要自己处理，立即调用 fail 说明需要用户本人操作。
 5. 每次给出动作前，先用一两句话写出：截图里当前的状态、任务已完成到哪一步、接下来要做什么。
 6. 任务完成后调用 done 并写明结果；确实无法完成时调用 fail 说明原因。done 要单独作为一轮输出：先执行动作、看到新截图确认结果后再 done。
-7. 如果同样的操作做了两次画面仍没有朝目标变化，换一种方法（例如改用键盘输入、快捷键或菜单），不要继续重复。
+7. 程序会等界面和网页加载稳定后才给你新截图，通常不需要主动 wait；只有截图里明显还在加载（空白页、转圈、进度条）时才 wait。
+8. 如果同样的操作做了两次画面仍没有朝目标变化，换一种方法（例如改用键盘输入、快捷键或菜单），不要继续重复。
 {proto}"""
 
 
@@ -121,6 +129,10 @@ class Agent:
         self.brain, self.env, self.caps, self.cfg, self.log = brain, env, caps, cfg, log
         self.history: list[dict[str, Any]] = []    # messages after the system prompt
         self.usage = Usage()
+        self.inbox: Inbox | None = None           # live sessions: user interjections (voice / typing)
+        self.quick: Callable[[str, Observation], str | None] | None = None   # runs simple interjections directly
+        self._t_turn = time.time()
+        self._live_s = 0.0
 
     # ---------------------------------------------------------------- context
     def _obs_message(self, obs: Observation, prefix: str = "") -> dict[str, Any]:
@@ -179,18 +191,72 @@ class Agent:
                                    cfg.max_actions_per_turn)
             blocker = detect_blocker(obs) if cfg.guard else ""
             for step in range(1, cfg.max_steps + 1):
+                if self.inbox is not None:
+                    said = self.inbox.drain()
+                    if any(is_stop(t) for t in said):
+                        status, summary = "interrupted", "用户喊停：" + "；".join(said)
+                        self.log("<< 停止：" + "；".join(said))
+                        trace.write("interject", step=step, text=said, stop=True)
+                        break
+                    if said:
+                        self.log("<< 插话：" + "；".join(said))
+                        heard = "（来自语音识别，可能有同音字错误，请按读音推测原意）" \
+                            if getattr(self.inbox, "voice_used", False) else ""
+                        # simple commands ("点 8", "按回车") are executed at once; the model is told what was done
+                        handled = {t: r for t in said if self.quick is not None and (r := self.quick(t, obs))}
+                        trace.write("interject", step=step, text=said, executed=handled)
+                        text = "【用户插话】" + "；".join(
+                            f"{t}（已直接执行：{handled[t]}）" if t in handled else t for t in said) + heard
+                        if handled:
+                            self.env.settle(None)
+                            obs = self.env.observe(step)
+                            if obs.frame:
+                                trace.frame(step, obs.frame.jpeg)
+                            self.history.append(self._obs_message(
+                                obs, prefix=text + "\n这是执行后的画面。以用户的最新要求为准继续；如果用户只是在亲自一步步"
+                                                 "操作、原任务已经没有要你做的，就直接 done。"))
+                        else:
+                            self.history.append({"role": "user", "content": text +
+                                                 "\n以这条最新要求为准调整接下来的操作；和原任务冲突时按新要求做。"})
                 if blocker:
                     status, summary = "needs_user", blocker
                     self.log("NEEDS USER: " + blocker)
                     trace.write("blocked", step=step, reason=blocker)
                     break
                 msgs = self.build_messages(system)
+                live: dict[str, tuple[bool, str, Action]] = {}    # call_id -> (ok, line, action) run while streaming
+                self._t_turn = time.time()
                 try:
-                    res = self.brain.chat(msgs, tools=TOOL_SPECS if cfg.use_tools else None, max_tokens=cfg.max_tokens)
+                    if cfg.stream and cfg.use_tools and hasattr(self.brain, "chat_stream"):
+                        res = self.brain.chat_stream(
+                            msgs, tools=TOOL_SPECS, max_tokens=cfg.max_tokens,
+                            on_call=self._streamer(obs, live, trace, step),
+                            should_abort=self.inbox.pending if self.inbox is not None else None)
+                    else:
+                        res = self.brain.chat(msgs, tools=TOOL_SPECS if cfg.use_tools else None,
+                                              max_tokens=cfg.max_tokens)
+                        if self.inbox is not None and self.inbox.pending():
+                            raise StreamAborted(res)          # the user spoke meanwhile: this reply is stale
+                except StreamAborted as e:
+                    # Barge-in: drop the rest of this reply. Actions already run stay done; look again and let the
+                    # next iteration pick up what the user said.
+                    done_lines = [line for _, line, _ in live.values()]
+                    trace.write("aborted", step=step, executed=done_lines, partial=e.partial.text[:500])
+                    self.log("    (用户插话，打断本轮回复)")
+                    self.env.settle(None)
+                    obs = self.env.observe(step)
+                    if obs.frame:
+                        trace.frame(step, obs.frame.jpeg)
+                    note = "（你上一轮的回复被用户插话打断" + ("；已经执行：" + "；".join(done_lines) if done_lines else
+                                                       "，没有执行任何动作") + "）"
+                    self.history.append(self._obs_message(obs, prefix=note))
+                    continue
                 except ProviderError as e:
                     status, summary = "error", str(e)
                     trace.write("error", step=step, error=str(e)[:800])
                     break
+                if live:      # latency_s spans the whole stream, including actions we ran meanwhile
+                    res.latency_s = max(0.0, res.latency_s - self._live_s)
                 self.usage.add(res.usage)
                 actions, errors = self._decode(res)
                 trace.write("response", step=step, latency=round(res.latency_s, 2), text=res.text[:2000],
@@ -198,8 +264,11 @@ class Agent:
                             actions=[a.describe() for a in actions], decode_errors=errors)
                 self._append_assistant(res)
                 thought = res.text.strip().replace("\n", " ")
-                self.log(f"[{step}] {res.latency_s:.1f}s in={res.usage.input} cached={res.usage.cached} "
-                         f"out={res.usage.output}  {thought[:100]}")
+                stats = f"{res.latency_s:.1f}s in={res.usage.input} cached={res.usage.cached} out={res.usage.output}"
+                if live:   # streamed: the thought was printed before the first action ran
+                    self.log(f"    ({stats})")
+                else:
+                    self.log(f"[{step}] {stats}  {thought[:100]}")
                 if not actions:
                     no_action_streak += 1
                     self._reply_tools(res, {})
@@ -239,37 +308,30 @@ class Agent:
                 batch = work[:cfg.max_actions_per_turn]
                 last_done: Action | None = None
                 failed = False
+                interrupted = False
                 for a in batch:
-                    t_act = time.time()
-                    try:
-                        a2, obs2, note = self._maybe_refine(a, obs, res.text, trace, step)
-                        r = self.env.act(a2, obs2, self.caps)
-                        if note:
-                            r.setdefault("refine", note)
-                    except OutOfBounds as e:
-                        r = {"ok": False, "error": str(e)}
-                    except Exception as e:  # driver errors must not kill the run; report back to the model
-                        r = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
-                    ok = r.get("ok", False)
-                    tgt = r.get("target") or r.get("dry_run") or ""
-                    line = f"{a.describe()} → {'成功' if ok else '失败'}" + (f"（{tgt}）" if tgt else "") + \
-                           ("" if ok else f"：{r.get('error', '')}")
+                    if a.call_id and a.call_id in live:
+                        ok, line, _ = live[a.call_id]          # already executed while the reply was streaming
+                    elif self.inbox is not None and self.inbox.pending():
+                        interrupted = True                    # the user spoke: don't run stale actions
+                        break
+                    else:
+                        ok, line = self._execute(a, obs, res.text, trace, step)
                     lines.append(line)
                     results[a.call_id or ""] = line
-                    self.log("    -> " + line)
-                    trace.write("action", step=step, action=a.describe(), result=r, ms=round((time.time() - t_act) * 1000))
                     last_done = a
                     if not ok:
                         failed = True
                         fail_streak[a.describe()] = fail_streak.get(a.describe(), 0) + 1
                         break
                     fail_streak.clear()
-                    if a is not batch[-1]:
+                    if a is not batch[-1] and not (a.call_id and a.call_id in live):
                         time.sleep(0.06)
                 executed = len(lines)
                 skipped = work[executed:]
                 if skipped:
-                    why = "前一个动作失败" if failed else f"超出每轮 {cfg.max_actions_per_turn} 个动作的上限"
+                    why = ("用户插话" if interrupted else "前一个动作失败" if failed
+                           else f"超出每轮 {cfg.max_actions_per_turn} 个动作的上限")
                     for a in skipped:
                         results.setdefault(a.call_id or "", f"未执行（{why}）")
                     lines.append(f"以下动作未执行（{why}）：" + "；".join(a.describe() for a in skipped))
@@ -305,6 +367,59 @@ class Agent:
             trace.close()
         return RunResult(status=status, summary=summary, steps=step, seconds=secs, usage=self.usage,
                          trace_path=trace.path)
+
+    # ---------------------------------------------------------------- execution
+    def _execute(self, a: Action, obs: Observation, intent: str, trace: Trace, step: int) -> tuple[bool, str]:
+        t_act = time.time()
+        try:
+            a2, obs2, note = self._maybe_refine(a, obs, intent, trace, step)
+            r = self.env.act(a2, obs2, self.caps)
+            if note:
+                r.setdefault("refine", note)
+        except OutOfBounds as e:
+            r = {"ok": False, "error": str(e)}
+        except Exception as e:  # driver errors must not kill the run; report back to the model
+            r = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
+        ok = bool(r.get("ok", False))
+        tgt = r.get("target") or r.get("dry_run") or ""
+        line = f"{a.describe()} → {'成功' if ok else '失败'}" + (f"（{tgt}）" if tgt else "") + \
+               ("" if ok else f"：{r.get('error', '')}")
+        self.log("    -> " + line)
+        trace.write("action", step=step, action=a.describe(), result=r, ms=round((time.time() - t_act) * 1000),
+                    t_rel=round(t_act - self._t_turn, 3))
+        return ok, line
+
+    def _streamer(self, obs: Observation, live: dict[str, tuple[bool, str, Action]], trace: Trace, step: int
+                  ) -> Callable[[dict[str, Any], str], None]:
+        """on_call for chat_stream: run each tool call as soon as it has fully arrived."""
+        self._t_turn = time.time()
+        self._live_s = 0.0
+        state = {"stop": False}
+
+        def on_call(c: dict[str, Any], text: str) -> None:
+            if state["stop"] or len(live) >= self.cfg.max_actions_per_turn:
+                return
+            if self.inbox is not None and self.inbox.pending():
+                state["stop"] = True
+                return
+            try:
+                a = decode_tool_call(c["name"], c["arguments"], c["id"])
+            except DecodeError:
+                return
+            if a.kind in ("done", "fail"):
+                state["stop"] = True          # anything after done/fail is ignored; done itself is handled later
+                return
+            if live:
+                time.sleep(0.06)
+            else:
+                self.log(f"[{step}] {text.strip().replace(chr(10), ' ')[:100]}")
+            t = time.time()
+            ok, line = self._execute(a, obs, text, trace, step)
+            self._live_s += time.time() - t
+            live[c["id"]] = (ok, line, a)
+            if not ok:
+                state["stop"] = True
+        return on_call
 
     # ---------------------------------------------------------------- progress / refine
     @staticmethod

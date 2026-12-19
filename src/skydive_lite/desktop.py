@@ -1,6 +1,7 @@
 """macOS desktop access through cua-driver: daemon lifecycle, observation (screenshot + AX elements), execution."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -8,10 +9,11 @@ import shutil
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import coords, native
-from .imaging import changed_pixels, crop_png, png_size, thumbnail, to_model_jpeg
+from .imaging import changed_pixels, crop_png, model_size, png_size, thumbnail, to_model_jpeg
 from .types import Action, Capabilities, Element, Frame, Observation, Target
 
 DEFAULT_APP = "~/.hermes/tools/cua-driver-0.21.0-darwin-arm64/CuaDriver.app"
@@ -23,6 +25,11 @@ ACTIONABLE_ROLES = {
     "AXCell", "AXRow", "AXSlider", "AXIncrementor", "AXDisclosureTriangle", "AXSegmentedControl", "AXImage",
     "AXStaticText", "AXColorWell", "AXDockItem", "AXOutlineRow",
 }
+# Apps the agent never looks at or operates: the ones the user drives the agent from (their chat, terminal,
+# editor). In a live session the user often switches back to these while the agent works; acting on "whatever
+# is in front" would then click into the user's own conversation.
+PROTECTED_APPS = {"Claude", "Terminal", "iTerm2", "Code", "Visual Studio Code", "Cursor", "Ghostty", "Warp", "WezTerm",
+                  "kitty", "Alacritty", "Codex", "ChatGPT"}
 SKIP_APPS = {"Cua Driver", "CuaDriver", "Window Server", "Dock", "CursorUIViewService", "universalAccessAuthWarn",
              "Control Center", "Notification Center", "SystemUIServer", "Spotlight", "TextInputMenuAgent"}
 # Processes that draw macOS permission / authentication prompts. The agent must never answer these.
@@ -30,9 +37,11 @@ SYSTEM_PROMPT_APPS = {"UserNotificationCenter", "universalAccessAuthWarn", "Secu
                       "CoreServicesUIAgent", "tccd", "LocalAuthenticationRemoteService", "Captive Network Assistant"}
 # Out-of-process panels that belong to the front app (sandboxed open/save dialogs)
 PANEL_HINTS = ("Open and Save Panel", "openAndSavePanel", "QuickLookUIService")
+# Window levels of menus (101), floating panels (3) and modal panels (8) that belong to the front app
+POPUP_LAYERS = {3, 8, 101}
 # Seconds to wait after the last action of a turn before observing again (by action kind).
-SETTLE_AFTER = {"click": 0.12, "double_click": 0.2, "right_click": 0.2, "key": 0.1, "type": 0.1, "scroll": 0.2,
-                "drag": 0.2, "open_app": 0.5, "wait": 0.0}
+SETTLE_AFTER = {"click": 0.05, "double_click": 0.1, "right_click": 0.1, "key": 0.05, "type": 0.05, "scroll": 0.1,
+                "drag": 0.1, "open_app": 0.3, "wait": 0.0}   # observe() then waits until the screen is stable
 CHANGED_MIN_PIXELS = 2   # thumbnail pixels that must differ before we call the screen "changed"
 
 
@@ -166,9 +175,13 @@ class Desktop:
     for general VLMs); view="screen": the whole display, like Skydive does.
     """
 
+    protect: set[str] = PROTECTED_APPS
+
     def __init__(self, driver: CuaDriver, max_edge: int = 1280, min_edge: int = 768, with_elements: bool = True,
-                 dry_run: bool = False, view: str = "window", use_native: bool = True):
+                 dry_run: bool = False, view: str = "window", use_native: bool = True,
+                 protect: set[str] | None = None):
         self.d = driver
+        self.protect = PROTECTED_APPS if protect is None else protect
         self.native = use_native
         self.max_edge, self.min_edge = max_edge, min_edge
         self.with_elements = with_elements
@@ -178,23 +191,23 @@ class Desktop:
         self._last_key: tuple[bytes, tuple[int, int, int, int]] | None = None
         self._cursor_hidden = False
         self._last_win: int | None = None
+        self._shot: native.Shot | None = None
+        self._patient = False
+        self._pool = ThreadPoolExecutor(max_workers=1)
         self.points_w = 0.0     # logical width of the main display, in points
         self.screen_px = (0, 0)  # full capture size in pixels
         self.scale = 1.0
 
     def close(self) -> None:
+        self._pool.shutdown(wait=False)
+        if self._shot is not None:
+            self._shot.close()
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     # ------------------------------------------------------------- observe
     def _capture(self) -> tuple[str, int, int]:
         """Full-screen PNG in capture pixels. Returns (path, width, height)."""
-        if not self._cursor_hidden:
-            # cua-driver draws a labelled agent cursor; it lands in screenshots and hides buttons from the model
-            try:
-                self.d.call("set_agent_cursor_enabled", {"session": self.d.session, "enabled": False})
-            except DriverError:
-                pass
-            self._cursor_hidden = True
+        self._hide_agent_cursor()
         png = os.path.join(self._tmp, "desk.png")
         if os.path.exists(png):
             os.remove(png)
@@ -214,20 +227,52 @@ class Desktop:
         """macOS points -> capture pixels."""
         return self.screen_px[0] / self.points_w if self.points_w and self.screen_px[0] else self.scale
 
+    def _region_px(self, region_pts: dict[str, float] | None, cw: int, ch: int) -> tuple[int, int, int, int] | None:
+        if not region_pts:
+            return None
+        f = self.pt_to_px
+        x, y = max(0, round(region_pts["x"] * f)), max(0, round(region_pts["y"] * f))
+        w = min(round(region_pts["width"] * f), cw - x)
+        h = min(round(region_pts["height"] * f), ch - y)
+        if w >= 40 and h >= 40 and (w < cw or h < ch):
+            return x, y, w, h
+        return None
+
+    def _hide_agent_cursor(self) -> None:
+        if not self._cursor_hidden:
+            # cua-driver draws a labelled agent cursor; it lands in screenshots and hides buttons from the model
+            try:
+                self.d.call("set_agent_cursor_enabled", {"session": self.d.session, "enabled": False})
+            except DriverError:
+                pass
+            self._cursor_hidden = True
+
     def screenshot(self, region_pts: dict[str, float] | None = None) -> Frame:
         """Capture the screen; if region_pts (window bounds in points) is given, crop to it."""
+        if self.native and native.capture_available():
+            self._hide_agent_cursor()
+            shot = native.capture()
+            if shot is not None:
+                if self._shot is not None:
+                    self._shot.close()
+                self._shot = shot
+                self.screen_px = (shot.w, shot.h)
+                self.points_w = native.display_points()[0]
+                r = self._region_px(region_pts, shot.w, shot.h)
+                x, y, w, h = r if r else (0, 0, shot.w, shot.h)
+                kind = "window" if r else "screen"
+                mw, mh, _ = model_size(w, h, self.max_edge, self.min_edge if kind == "window" else 0)
+                return Frame(jpeg=shot.jpeg(x, y, w, h, mw, mh), capture_w=w, capture_h=h, model_w=mw, model_h=mh,
+                             scale=self.scale, thumb=shot.gray(x, y, w, h), offset_x=x, offset_y=y, region=kind)
         png, cw, ch = self._capture()
         ox = oy = 0
         src, kind = png, "screen"
-        if region_pts:
-            f = self.pt_to_px
-            x, y = max(0, round(region_pts["x"] * f)), max(0, round(region_pts["y"] * f))
-            w = min(round(region_pts["width"] * f), cw - x)
-            h = min(round(region_pts["height"] * f), ch - y)
-            if w >= 40 and h >= 40 and (w < cw or h < ch):
-                src = os.path.join(self._tmp, "crop.png")
-                crop_png(png, src, x, y, w, h)
-                ox, oy, cw, ch, kind = x, y, w, h, "window"
+        r = self._region_px(region_pts, cw, ch)
+        if r:
+            x, y, w, h = r
+            src = os.path.join(self._tmp, "crop.png")
+            crop_png(png, src, x, y, w, h)
+            ox, oy, cw, ch, kind = x, y, w, h, "window"
         jpeg, mw, mh = to_model_jpeg(src, self.max_edge, min_edge=self.min_edge if kind == "window" else 0)
         return Frame(jpeg=jpeg, capture_w=cw, capture_h=ch, model_w=mw, model_h=mh, scale=self.scale,
                      thumb=thumbnail(src), offset_x=ox, offset_y=oy, region=kind)
@@ -237,18 +282,37 @@ class Desktop:
         ws = native.windows_front_to_back()
         if ws:
             normal = [w for w in ws if w.get("layer") == 0 and w.get("app_name") not in SKIP_APPS
+                      and w.get("app_name") not in self.protect
                       and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60]
             mine = [w for w in normal if w.get("pid") == pid]
             if normal and mine and normal[0] is not mine[0] and any(h in normal[0]["app_name"] for h in PANEL_HINTS):
                 return normal[0]         # e.g. a sandboxed app's Save panel, owned by a helper process
             if mine:
                 return mine[0]
+            if normal:
+                # front app has no window (e.g. TextEdit after closing its last document): what the user sees is
+                # the topmost window of some other app, so show that instead of the whole screen
+                return {**normal[0], "_not_front": True}
             return None
         # fallback: cua-driver's list (z_index is not always reliable; see docs/STATUS.md)
         ws = self.d.call("list_windows", {}).get("windows", [])
         mine = [w for w in ws if w.get("pid") == pid and w.get("is_on_screen") and w.get("layer") == 0
                 and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60 and w.get("app_name") not in SKIP_APPS]
         return max(mine, key=lambda w: w.get("z_index") or 0) if mine else None
+
+    def _with_popups(self, win: dict[str, Any], pid: int | None) -> dict[str, float]:
+        """Window bounds grown to include the same app's open menus, popovers and floating panels,
+        which are separate windows above it (menus: layer 101) and would otherwise be cropped away."""
+        b = dict(win["bounds"])
+        owner = {win.get("pid"), pid}
+        for w in native.windows_front_to_back():
+            wb = w["bounds"]
+            if w.get("pid") in owner and w.get("layer") in POPUP_LAYERS and wb["width"] >= 20 and wb["height"] >= 20:
+                x1, y1 = min(b["x"], wb["x"]), min(b["y"], wb["y"])
+                x2 = max(b["x"] + b["width"], wb["x"] + wb["width"])
+                y2 = max(b["y"] + b["height"], wb["y"] + wb["height"])
+                b = {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}
+        return b
 
     def system_prompt_window(self) -> str:
         """Name of a process showing a macOS permission/authentication prompt *in front*, else ''.
@@ -273,25 +337,38 @@ class Desktop:
             win = None
         raw: list[dict[str, Any]] = []
         note = ""
-        if self.with_elements and win:
-            try:
-                raw = self._elements_for(win, pid)
-            except (DriverError, subprocess.TimeoutExpired) as e:
-                note = f"(读取控件失败：{str(e)[:120]})"
+        # read the AX tree (a cua-driver subprocess) while we capture the screen in-process
+        fut = self._pool.submit(self._elements_for, win, pid) if (self.with_elements and win) else None
         wid = (win or {}).get("window_id")
         switched = self._last_win is not None and wid != self._last_win
         self._last_win = wid
-        region = win["bounds"] if (win and self.view == "window") else None
+        region = self._with_popups(win, pid) if (win and self.view == "window") else None
         frame = self.screenshot(region)
-        if switched:
-            # a window just opened / switched: macOS animates it, so wait until two captures agree (<= ~1.2 s)
-            for _ in range(4):
-                time.sleep(0.2)
+        moved = self._last_key is None or changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
+        patient, self._patient = self._patient, False
+        if switched or patient or (moved and self._shot is not None):
+            # Something changed (page transition, window open animation, loading): wait until consecutive captures
+            # agree. In-process capture costs ~20 ms, so this is cheap; with the slow fallback only on window switch.
+            # After a submit / app launch, be patient (pages load for seconds) and require a longer quiet period.
+            # Loading changes large areas; carousels/spinners change a few pixels forever, so the patient mode
+            # treats <0.5% changed thumbnail pixels as quiet (the strict mode still sees one calculator digit).
+            if self._shot is None:
+                interval, budget, need, tol = 0.2, 0.8, 1, CHANGED_MIN_PIXELS
+            elif patient:
+                interval, budget, need, tol = 0.25, 3.0, 2, max(CHANGED_MIN_PIXELS, len(frame.thumb) // 200)
+            else:
+                interval, budget, need, tol = 0.1, 1.0, 1, CHANGED_MIN_PIXELS
+            t_end, quiet = time.time() + budget, 0
+            while time.time() < t_end and quiet < need:
+                time.sleep(interval)
                 again = self.screenshot(region)
-                stable = changed_pixels(again.thumb, frame.thumb) < CHANGED_MIN_PIXELS
+                quiet = quiet + 1 if changed_pixels(again.thumb, frame.thumb) < tol else 0
                 frame = again
-                if stable:
-                    break
+        if fut is not None:
+            try:
+                raw = fut.result(timeout=35)
+            except (DriverError, subprocess.TimeoutExpired, TimeoutError) as e:
+                note = f"(读取控件失败：{str(e)[:120]})"
         live = {w.get("window_id") for w in native.windows_front_to_back()} if _retry and wid is not None else set()
         if live and wid not in live:
             time.sleep(0.25)        # the window closed while we were capturing it: look again
@@ -300,6 +377,13 @@ class Desktop:
         changed = self._last_key is None or geom != self._last_key[1] or \
             changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         self._last_key = (frame.thumb, geom)
+        if win is not None and win.get("_not_front") and app in self.protect:
+            note = (note + " " if note else "") + (f"（前台是用户自己正在用的「{app}」，它受保护、不会被截图或操作。"
+                                                   f"截图是它后面最上层的窗口，属于「{win.get('app_name')}」；"
+                                                   "要操作某个应用请先用 open_app 切换过去。）")
+        elif win is not None and win.get("_not_front"):
+            note = (note + " " if note else "") + (f"（前台应用「{app}」当前没有可见窗口。截图是屏幕最上层的窗口，"
+                                                   f"属于「{win.get('app_name')}」；点击它会切换到该应用。）")
         if win is None and app:
             note = (note + " " if note else "") + (f"（前台应用「{app}」当前没有可见窗口，下面是整个屏幕的截图。"
                                                    "要使用某个应用请先用 open_app 打开或切换，不要去点别的窗口。）")
@@ -344,10 +428,11 @@ class Desktop:
     def settle(self, last: Action | None) -> None:
         """Short, action-dependent pause before the next observation (replaces a fixed settle wait)."""
         d = SETTLE_AFTER.get(last.kind, 0.15) if last else 0.0
-        if last and last.kind == "type" and last.submit:
-            d = 0.6
-        if last and last.kind == "key" and (last.text or "").lower() in ("return", "enter"):
-            d = 0.5
+        submit = last is not None and ((last.kind == "type" and last.submit) or last.kind == "open_app" or
+                                       (last.kind == "key" and (last.text or "").lower() in ("return", "enter")))
+        if submit:
+            d = 0.4
+            self._patient = True       # observe() will wait for the page/app to finish loading (<= 3 s)
         if d:
             time.sleep(d)
 
@@ -355,13 +440,17 @@ class Desktop:
         """Crop the last full screenshot around the model's point and upscale it (two-stage grounding)."""
         f = obs.frame
         png = os.path.join(self._tmp, "desk.png")
-        if f is None or not os.path.exists(png):
+        if f is None or (self._shot is None and not os.path.exists(png)):
             return None
         cx, cy, _ = self.resolve(target, obs, caps)
         size = max(240, round(min(f.capture_w, f.capture_h) * frac))
         size = min(size, f.capture_w, f.capture_h)
         x0 = min(max(cx - size // 2, f.offset_x), f.offset_x + f.capture_w - size)
         y0 = min(max(cy - size // 2, f.offset_y), f.offset_y + f.capture_h - size)
+        if self._shot is not None:
+            mw, mh, _ = model_size(size, size, self.max_edge, 768)
+            return Frame(jpeg=self._shot.jpeg(x0, y0, size, size, mw, mh), capture_w=size, capture_h=size,
+                         model_w=mw, model_h=mh, scale=self.scale, thumb=b"", offset_x=x0, offset_y=y0, region="zoom")
         out = os.path.join(self._tmp, "zoom.png")
         crop_png(png, out, x0, y0, size, size)
         jpeg, mw, mh = to_model_jpeg(out, self.max_edge, min_edge=768)
@@ -413,7 +502,43 @@ class Desktop:
         f = self.pt_to_px or 1.0
         return x / f, y / f
 
+    def protected_at(self, x: float, y: float) -> str:
+        """Name of the protected app whose window is topmost at capture pixel (x, y), else ""."""
+        px, py = self._pt(int(x), int(y))
+        for w in native.windows_front_to_back():
+            b = w["bounds"]
+            if w.get("app_name") in SKIP_APPS or w.get("alpha", 1.0) <= 0.05 or w.get("layer", 0) > 101:
+                continue
+            if b["x"] <= px < b["x"] + b["width"] and b["y"] <= py < b["y"] + b["height"]:
+                return w["app_name"] if w.get("app_name") in self.protect else ""
+        return ""
+
+    def _blocked(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any] | None:
+        """Refuse actions that would land in a protected app (the user's own chat / terminal / editor)."""
+        if not self.protect or self.dry_run:
+            return None
+        if a.kind == "open_app" and (a.text or "") in self.protect:
+            return {"ok": False, "error": f"「{a.text}」是用户自己在用的应用，受保护，不能操作"}
+        pts: list[tuple[int, int]] = []
+        for t in (a.target, a.target2):
+            if t is not None:
+                with contextlib.suppress(Exception):    # a bad target is reported by the action itself
+                    x, y, _ = self.resolve(t, obs, caps)
+                    pts.append((x, y))
+        for x, y in pts:
+            if (name := self.protected_at(x, y)):
+                return {"ok": False, "error": f"这个位置是用户自己在用的「{name}」窗口，受保护，不会点击。"
+                                             "请先用 open_app 切到要操作的应用。"}
+        if a.kind in ("key", "type", "scroll") and not pts:
+            _, app = front_app()
+            if app in self.protect:
+                return {"ok": False, "error": f"当前前台是用户自己在用的「{app}」，受保护，按键/输入不会发出。"
+                                             "请先用 open_app 切到要操作的应用。"}
+        return None
+
     def act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
+        if a.kind not in ("done", "fail", "wait") and (blocked := self._blocked(a, obs, caps)) is not None:
+            return blocked
         desk = {"kind": "desktop", "display_id": "primary"}
         s = self.d.session
         fast = self.native and native.available()

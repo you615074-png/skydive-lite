@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import re
+import time
 
 import pytest
 
@@ -516,3 +517,279 @@ def test_refine_replaces_point_with_zoomed_answer(tmp_path):
 def test_caps_cache_is_keyed_by_codec():
     from skydive_lite.probe import cache_path
     assert cache_path("u", "m", 1280, 720, "tools") != cache_path("u", "m", 1280, 720, "text")
+
+
+# ------------------------------------------------------------------ streaming
+
+class _FakeResp:
+    def __init__(self, lines):
+        self.lines = [ln.encode() for ln in lines]
+
+    def __iter__(self):
+        return iter(self.lines)
+
+
+def _sse(obj):
+    return "data: " + json.dumps(obj)
+
+
+def test_chat_stream_emits_each_tool_call_when_complete(monkeypatch):
+    from skydive_lite.providers import OpenAICompat
+    chunks = [
+        _sse({"choices": [{"delta": {"content": "先点 7"}}]}),
+        _sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a", "function": {"name": "click", "arguments": "{\"elem"}}]}}]}),
+        _sse({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "ent\": 7}"}}]}}]}),
+        _sse({"choices": [{"delta": {"tool_calls": [{"index": 1, "id": "b", "function": {"name": "click", "arguments": "{\"element\": 8}"}}]}}]}),
+        _sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 9, "completion_tokens": 3}}),
+        "data: [DONE]",
+    ]
+    c = OpenAICompat(base_url="https://x", model="m")
+    monkeypatch.setattr(c, "_open", lambda path, body: (type("C", (), {"close": lambda self: None})(), _FakeResp(chunks)))
+    monkeypatch.setattr(c, "_release", lambda conn: None)
+    seen = []
+    res = c.chat_stream([], tools=[{}], on_call=lambda call, text: seen.append((call["id"], call["arguments"], text)))
+    assert seen == [("a", '{"element": 7}', "先点 7"), ("b", '{"element": 8}', "先点 7")]
+    assert res.usage.input == 9 and res.finish_reason == "tool_calls" and len(res.tool_calls) == 2
+
+
+class StreamBrain(ScriptBrain):
+    def chat_stream(self, messages, tools=None, on_call=None, **kw):
+        r = self.chat(messages, tools=tools, **kw)
+        for c in r.tool_calls:
+            on_call(c, r.text)
+        return r
+
+
+def test_agent_streaming_executes_each_action_once(tmp_path):
+    replies = [
+        ChatResult("", [_tc("click", {"element": 1}, 1), _tc("click", {"element": 2}, 2),
+                        _tc("done", {"summary": "x"}, 3)], Usage(), 0, raw_message={"content": None}),
+        ChatResult("", [_tc("done", {"summary": "ok"}, 4)], Usage(), 0, raw_message={"content": None}),
+    ]
+    env = FakeEnv()
+    res = Agent(StreamBrain(replies), env, Capabilities(vision=True, tools=True),
+                RunConfig(task="t", use_tools=True, trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert res.status == "done" and res.summary == "ok"
+    assert env.acted == ["click #1", "click #2"]
+
+
+def test_agent_streaming_stops_after_failure(tmp_path):
+    class FailSecond(FakeEnv):
+        def act(self, a, obs, caps):
+            self.acted.append(a.describe())
+            return {"ok": a.describe() != "click #2", "error": "nope"}
+    replies = [
+        ChatResult("", [_tc("click", {"element": 1}, 1), _tc("click", {"element": 2}, 2),
+                        _tc("click", {"element": 3}, 3)], Usage(), 0, raw_message={"content": None}),
+        ChatResult("", [_tc("fail", {"reason": "x"}, 4)], Usage(), 0, raw_message={"content": None}),
+    ]
+    env = FailSecond()
+    brain = StreamBrain(replies)
+    Agent(brain, env, Capabilities(vision=True, tools=True),
+          RunConfig(task="t", use_tools=True, trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert env.acted == ["click #1", "click #2"]
+    assert "前一个动作失败" in json.dumps(brain.requests[1], ensure_ascii=False)
+
+
+def test_capture_region_includes_open_menu(monkeypatch):
+    from skydive_lite import desktop as dmod
+    win = {"window_id": 5, "pid": 50, "app_name": "Safari", "layer": 0, "bounds": _b(298, 45, 1324, 940)}
+    wins = [{"window_id": 9, "pid": 50, "app_name": "Safari", "layer": 101, "bounds": _b(293, 31, 328, 342)},
+            {"window_id": 6, "pid": 450, "app_name": "Window Server", "layer": 24, "bounds": _b(0, 0, 1920, 30)}, win]
+    monkeypatch.setattr(dmod.native, "windows_front_to_back", lambda: wins)
+    desk = dmod.Desktop.__new__(dmod.Desktop)
+    assert desk._with_popups(win, 50) == {"x": 293, "y": 31, "width": 1329, "height": 954}
+
+
+def test_front_app_without_window_falls_back_to_topmost_window(monkeypatch):
+    from skydive_lite import desktop as dmod
+    wins = [{"window_id": 3, "pid": 60, "app_name": "Safari", "layer": 0, "bounds": _b(0, 0, 900, 700)},
+            {"window_id": 4, "pid": 70, "app_name": "Finder", "layer": 0, "bounds": _b(50, 50, 900, 700)}]
+    monkeypatch.setattr(dmod.native, "windows_front_to_back", lambda: wins)
+    desk = dmod.Desktop.__new__(dmod.Desktop)
+    w = desk.front_window(99)          # e.g. TextEdit with no documents open
+    assert w["window_id"] == 3 and w["_not_front"] is True
+
+
+# ------------------------------------------------------------------ realtime adapter (fake connection)
+
+class FakeRT:
+    def __init__(self, script):
+        self.sent, self.script = [], list(script)
+
+    def send_json(self, obj):
+        self.sent.append(obj)
+
+    def recv_json(self):
+        return self.script.pop(0)
+
+    def close(self):
+        pass
+
+
+def test_realtime_brain_uploads_only_new_items_and_streams_calls():
+    from skydive_lite.realtime import RealtimeBrain
+    turn1 = [{"type": "response.output_text.delta", "delta": "点 7"},
+             {"type": "response.function_call_arguments.done", "call_id": "c1", "name": "click",
+              "arguments": '{"element": 7}'},
+             {"type": "response.done", "response": {"usage": {"input_tokens": 50, "output_tokens": 5}}}]
+    turn2 = [{"type": "response.function_call_arguments.done", "call_id": "c2", "name": "done",
+              "arguments": '{"summary": "ok"}'},
+             {"type": "response.done", "response": {"usage": {}}}]
+    fake = FakeRT(turn1 + turn2)
+    b = RealtimeBrain(url="wss://x", connect=lambda: fake, keep_images=1)
+    img = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": [{"type": "text", "text": "obs0"}, img]}]
+    seen = []
+    r1 = b.chat_stream(msgs, tools=[{"type": "function", "function": {"name": "click", "parameters": {}}}],
+                       on_call=lambda c, t: seen.append((c["name"], t)))
+    assert seen == [("click", "点 7")] and r1.usage.input == 50
+    kinds = [m["type"] for m in fake.sent]
+    assert kinds == ["session.update", "conversation.item.create", "response.create"]
+    assert fake.sent[0]["session"]["tools"][0]["name"] == "click"
+    assert fake.sent[1]["item"]["content"][1]["type"] == "input_image"
+    msgs += [{"role": "assistant", "content": None, "tool_calls": []},
+             {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+             {"role": "user", "content": [{"type": "text", "text": "obs1"}, img]}]
+    fake.sent.clear()
+    b.chat_stream(msgs, tools=None)
+    kinds = [m["type"] for m in fake.sent]
+    # only the new tool output + new observation; the oldest screenshot item is deleted (keep_images=1)
+    assert kinds == ["conversation.item.create", "conversation.item.create", "conversation.item.delete",
+                     "response.create"]
+    assert fake.sent[0]["item"]["type"] == "function_call_output" and fake.sent[0]["item"]["call_id"] == "c1"
+
+
+def test_websocket_frame_roundtrip():
+    from skydive_lite import realtime as rt
+    ws = rt.WebSocket.__new__(rt.WebSocket)
+    out = []
+    ws.sock = type("S", (), {"sendall": lambda self, b: out.append(b)})()
+    ws.send_json({"a": "你好" * 100})
+    frame = out[0]
+    assert frame[0] == 0x81 and frame[1] & 0x80          # FIN+text, masked
+    # unmask and decode like a server would
+    n = frame[1] & 0x7F
+    off = 2 + (2 if n == 126 else 8 if n == 127 else 0)
+    mask, payload = frame[off:off + 4], frame[off + 4:]
+    data = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    assert json.loads(data) == {"a": "你好" * 100}
+    # server -> client: unmasked text frame split in two fragments
+    msg = json.dumps({"type": "x"}).encode()
+    ws._buf = bytes([0x01, 3]) + msg[:3] + bytes([0x80, len(msg) - 3]) + msg[3:]
+    ws.sock = None
+    assert ws.recv_json() == {"type": "x"}
+
+
+def test_live_segmenter_splits_on_pause():
+    import array
+
+    from skydive_lite.live import FRAME, Segmenter
+    loud = array.array("h", [3000, -3000] * (FRAME // 2)).tobytes()
+    quiet = bytes(FRAME * 2)
+    seg = Segmenter(end_silence_ms=300, min_speech_ms=150)
+    out = [seg.feed(f) for f in [quiet] * 5 + [loud] * 20 + [quiet] * 12 + [loud] * 3 + [quiet] * 12]
+    utts = [o for o in out if o]
+    assert len(utts) == 1 and len(utts[0]) >= 20 * FRAME * 2      # the 90 ms blip is dropped as too short
+
+
+def test_quick_action_fast_path():
+    from skydive_lite.intent import is_stop, quick_action
+    els = [Element(1, "AXButton", "Equals", None, (0, 0, 10, 10)), Element(2, "AXButton", "7", None, (0, 0, 10, 10)),
+           Element(3, "AXStaticText", "Equals", None, (0, 0, 10, 10))]
+    o = Observation(step=0, frame=None, elements=els)
+    assert quick_action("点击等号", o)[0].target.element == 1
+    assert quick_action("请帮我点一下 7。", o)[0].target.element == 2
+    assert quick_action("打开计算器", o)[0].text == "Calculator"
+    assert quick_action("按 cmd+s", o)[0].text == "cmd+s"
+    assert quick_action("输入：你好，世界", o)[0].text == "你好，世界"
+    assert quick_action("打开计算器，算 12 乘 3", o) is None       # compound -> model
+    assert quick_action("点 保存", o) is None                       # not on screen -> model
+    assert is_stop("停！") and not is_stop("停车场")
+
+
+def test_agent_interjection_and_stop(tmp_path):
+    class Box:
+        def __init__(self, items):
+            self.items = list(items)
+
+        def pending(self):
+            return bool(self.items) and self.items[0] is not None
+
+        def drain(self):
+            out = []
+            while self.items and self.items[0] is not None:
+                out.append(self.items.pop(0))
+            if self.items:
+                self.items.pop(0)
+            return out
+    replies = [ChatResult("", [_tc("click", {"element": 1}, 1)], Usage(), 0, raw_message={"content": None}),
+               ChatResult("", [_tc("click", {"element": 2}, 2)], Usage(), 0, raw_message={"content": None})]
+    brain = ScriptBrain(replies)
+    ag = Agent(brain, FakeEnv(), Capabilities(vision=True, tools=True),
+               RunConfig(task="t", use_tools=True, stream=False, trace_dir=str(tmp_path)), log=lambda s: None)
+    ag.inbox = Box([None, "改成点 2", None, "停"])     # None = "nothing new at this poll"
+    res = ag.run()
+    assert res.status == "interrupted"
+    assert "【用户插话】改成点 2" in json.dumps(brain.requests[1], ensure_ascii=False)
+
+
+def test_live_session_fast_path_uses_watched_frame_and_model_for_the_rest(tmp_path):
+    from skydive_lite.live import Inbox, LiveSession, Speaker, Utterance
+
+    class Env(FakeEnv):
+        def __init__(self):
+            super().__init__()
+            self.observes = 0
+
+        def observe(self, step):
+            self.observes += 1
+            o = super().observe(step)
+            o.elements = [Element(7, "AXButton", "Equals", None, (0, 0, 10, 10))]
+            return o
+
+    env = Env()
+    inbox = Inbox()
+    brain = ScriptBrain([ChatResult("", [_tc("done", {"summary": "好了"}, 1)], Usage(), 0,
+                                    raw_message={"content": None})])
+    sess = LiveSession(brain, env, Capabilities(vision=True, tools=True),
+                       lambda t: RunConfig(task=t, use_tools=True, stream=False, trace_dir=str(tmp_path)),
+                       inbox, Speaker(enabled=False), log=lambda s: None)
+    sess.watcher.interval = 0.01
+    sess.watcher.start()
+    sess.watcher.resume()
+    deadline = time.time() + 2
+    while sess.watcher.samples == 0 and time.time() < deadline:
+        time.sleep(0.01)
+    for t in ("点等号", "帮我看看屏幕上有什么", "退出"):
+        inbox.put(Utterance(t, "script", time.time()))
+    recs = sess._loop()
+    sess.watcher.stop()
+    assert [r.path for r in recs] == ["fast", "model", "exit"]
+    assert "click #7" in env.acted
+    assert sess.reused >= 1
+
+
+def test_protected_app_is_never_observed_or_clicked(monkeypatch):
+    from skydive_lite import desktop as dk
+    from skydive_lite.types import Target
+    wins = [
+        {"window_id": 1, "pid": 10, "app_name": "Claude", "title": "chat", "layer": 0, "alpha": 1.0,
+         "bounds": {"x": 0, "y": 0, "width": 800, "height": 600}},
+        {"window_id": 2, "pid": 20, "app_name": "Calculator", "title": "", "layer": 0, "alpha": 1.0,
+         "bounds": {"x": 700, "y": 100, "width": 230, "height": 400}},
+    ]
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: wins)
+    monkeypatch.setattr(dk, "front_app", lambda: (10, "Claude"))
+    d = dk.Desktop.__new__(dk.Desktop)
+    d.protect, d.dry_run, d._pt = dk.PROTECTED_APPS, False, (lambda x, y: (x, y))
+    w = d.front_window(10)
+    assert w["app_name"] == "Calculator" and w["_not_front"]
+    caps = Capabilities(vision=True, tools=True, coord_mode="pixel")
+    obs = Observation(step=0, frame=Frame(jpeg=b"", capture_w=1920, capture_h=1080, model_w=1920, model_h=1080))
+    d.resolve = lambda t, o, c: (t.x, t.y, f"@{t.x},{t.y}")
+    hit_claude = d._blocked(Action("click", target=Target(x=300, y=300)), obs, caps)
+    assert hit_claude and "Claude" in hit_claude["error"]
+    assert d._blocked(Action("click", target=Target(x=850, y=300)), obs, caps) is None   # calculator part
+    assert d._blocked(Action("type", text="hi"), obs, caps)          # keys would go to the user's chat
+    assert d._blocked(Action("open_app", text="Claude"), obs, caps)

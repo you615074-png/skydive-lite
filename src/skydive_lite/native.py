@@ -274,3 +274,151 @@ def windows_front_to_back() -> list[dict[str, Any]]:
     finally:
         _cf.CFRelease(arr)
     return out
+
+
+# ------------------------------------------------------------------ capture (in-process, no subprocesses)
+# CGDisplayCreateImage + CoreGraphics scaling + ImageIO JPEG encoding: ~30 ms for a window crop, versus
+# ~250 ms for cua-driver's screenshot file plus several `sips` processes.
+if _ok:
+    try:
+        _io = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/ImageIO.framework/ImageIO")
+    except OSError:
+        _io = None
+    _cg.CGMainDisplayID.restype = ctypes.c_uint32
+    _cg.CGDisplayCreateImage.restype = _VP
+    _cg.CGDisplayCreateImage.argtypes = [ctypes.c_uint32]
+    _cg.CGDisplayBounds.restype = _Rect
+    _cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+    _cg.CGImageGetWidth.restype = ctypes.c_size_t
+    _cg.CGImageGetWidth.argtypes = [_VP]
+    _cg.CGImageGetHeight.restype = ctypes.c_size_t
+    _cg.CGImageGetHeight.argtypes = [_VP]
+    _cg.CGImageCreateWithImageInRect.restype = _VP
+    _cg.CGImageCreateWithImageInRect.argtypes = [_VP, _Rect]
+    _cg.CGImageRelease.argtypes = [_VP]
+    _cg.CGColorSpaceCreateDeviceRGB.restype = _VP
+    _cg.CGColorSpaceCreateDeviceGray.restype = _VP
+    _cg.CGColorSpaceRelease.argtypes = [_VP]
+    _cg.CGBitmapContextCreate.restype = _VP
+    _cg.CGBitmapContextCreate.argtypes = [_VP, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+                                          _VP, ctypes.c_uint32]
+    _cg.CGBitmapContextCreateImage.restype = _VP
+    _cg.CGBitmapContextCreateImage.argtypes = [_VP]
+    _cg.CGContextSetInterpolationQuality.argtypes = [_VP, ctypes.c_int]
+    _cg.CGContextDrawImage.argtypes = [_VP, _Rect, _VP]
+    _cg.CGContextRelease.argtypes = [_VP]
+    _cf.CFDataCreateMutable.restype = _VP
+    _cf.CFDataCreateMutable.argtypes = [_VP, ctypes.c_long]
+    _cf.CFDataGetLength.restype = ctypes.c_long
+    _cf.CFDataGetLength.argtypes = [_VP]
+    _cf.CFDataGetBytePtr.restype = ctypes.POINTER(ctypes.c_ubyte)
+    _cf.CFDataGetBytePtr.argtypes = [_VP]
+    _cf.CFNumberCreate.restype = _VP
+    _cf.CFNumberCreate.argtypes = [_VP, ctypes.c_int, _VP]
+    _cf.CFDictionaryCreate.restype = _VP
+    _cf.CFDictionaryCreate.argtypes = [_VP, ctypes.POINTER(_VP), ctypes.POINTER(_VP), ctypes.c_long, _VP, _VP]
+    if _io is not None:
+        _io.CGImageDestinationCreateWithData.restype = _VP
+        _io.CGImageDestinationCreateWithData.argtypes = [_VP, _VP, ctypes.c_size_t, _VP]
+        _io.CGImageDestinationAddImage.argtypes = [_VP, _VP, _VP]
+        _io.CGImageDestinationFinalize.restype = ctypes.c_bool
+        _io.CGImageDestinationFinalize.argtypes = [_VP]
+
+
+class Shot:
+    """A full-display capture held in memory (CGImageRef). Crop/scale/encode from it without touching disk."""
+
+    def __init__(self, img: int):
+        self.img = img
+        self.w = int(_cg.CGImageGetWidth(img))
+        self.h = int(_cg.CGImageGetHeight(img))
+
+    def close(self) -> None:
+        if self.img:
+            _cg.CGImageRelease(self.img)
+            self.img = 0
+
+    def _crop(self, x: int, y: int, w: int, h: int) -> int:
+        if (x, y, w, h) == (0, 0, self.w, self.h):
+            return 0
+        return _cg.CGImageCreateWithImageInRect(self.img, _Rect(_Pt(x, y), _Size(w, h)))
+
+    def jpeg(self, x: int, y: int, w: int, h: int, out_w: int, out_h: int, quality: float = 0.7) -> bytes:
+        """Crop (capture px) -> scale to out_w x out_h -> JPEG bytes."""
+        crop = self._crop(x, y, w, h)
+        src = crop or self.img
+        cs = _cg.CGColorSpaceCreateDeviceRGB()
+        ctx = _cg.CGBitmapContextCreate(None, out_w, out_h, 8, 0, cs, 5)   # kCGImageAlphaNoneSkipLast
+        _cg.CGContextSetInterpolationQuality(ctx, 3)                        # high
+        _cg.CGContextDrawImage(ctx, _Rect(_Pt(0, 0), _Size(out_w, out_h)), src)
+        scaled = _cg.CGBitmapContextCreateImage(ctx)
+        try:
+            return _encode_jpeg(scaled, quality)
+        finally:
+            _cg.CGImageRelease(scaled)
+            _cg.CGContextRelease(ctx)
+            _cg.CGColorSpaceRelease(cs)
+            if crop:
+                _cg.CGImageRelease(crop)
+
+    def gray(self, x: int, y: int, w: int, h: int, out_w: int = 160, out_h: int = 100) -> bytes:
+        """Tiny grayscale thumbnail of a region, for change detection."""
+        crop = self._crop(x, y, w, h)
+        src = crop or self.img
+        cs = _cg.CGColorSpaceCreateDeviceGray()
+        buf = (ctypes.c_ubyte * (out_w * out_h))()
+        ctx = _cg.CGBitmapContextCreate(buf, out_w, out_h, 8, out_w, cs, 0)  # kCGImageAlphaNone
+        _cg.CGContextSetInterpolationQuality(ctx, 2)
+        _cg.CGContextDrawImage(ctx, _Rect(_Pt(0, 0), _Size(out_w, out_h)), src)
+        _cg.CGContextRelease(ctx)
+        _cg.CGColorSpaceRelease(cs)
+        if crop:
+            _cg.CGImageRelease(crop)
+        return bytes(buf)
+
+
+_JPEG_UTI = 0
+_QUALITY_KEY = 0
+
+
+def _encode_jpeg(img: int, quality: float) -> bytes:
+    global _JPEG_UTI, _QUALITY_KEY
+    if not _JPEG_UTI:
+        _JPEG_UTI = _cfstr("public.jpeg")
+        _QUALITY_KEY = _cfstr("kCGImageDestinationLossyCompressionQuality")
+    data = _cf.CFDataCreateMutable(None, 0)
+    dest = _io.CGImageDestinationCreateWithData(data, _JPEG_UTI, 1, None)
+    q = ctypes.c_double(quality)
+    num = _cf.CFNumberCreate(None, 13, ctypes.byref(q))    # kCFNumberFloat64Type
+    keys = (_VP * 1)(_QUALITY_KEY)
+    vals = (_VP * 1)(num)
+    kcb = ctypes.addressof(ctypes.c_char.in_dll(_cf, "kCFTypeDictionaryKeyCallBacks"))
+    vcb = ctypes.addressof(ctypes.c_char.in_dll(_cf, "kCFTypeDictionaryValueCallBacks"))
+    props = _cf.CFDictionaryCreate(None, keys, vals, 1, kcb, vcb)
+    try:
+        _io.CGImageDestinationAddImage(dest, img, props)
+        if not _io.CGImageDestinationFinalize(dest):
+            raise RuntimeError("JPEG 编码失败")
+        n = _cf.CFDataGetLength(data)
+        return ctypes.string_at(_cf.CFDataGetBytePtr(data), n)
+    finally:
+        for o in (props, num, dest, data):
+            if o:
+                _cf.CFRelease(o)
+
+
+def capture_available() -> bool:
+    return _ok and _io is not None
+
+
+def capture() -> Shot | None:
+    """Capture the main display in pixels. None if capture is not possible."""
+    if not capture_available():
+        return None
+    img = _cg.CGDisplayCreateImage(_cg.CGMainDisplayID())
+    return Shot(img) if img else None
+
+
+def display_points() -> tuple[float, float]:
+    r = _cg.CGDisplayBounds(_cg.CGMainDisplayID())
+    return r.size.width, r.size.height

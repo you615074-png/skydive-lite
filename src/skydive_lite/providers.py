@@ -4,12 +4,13 @@ Any service exposing POST {base_url}/chat/completions with image_url content par
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,6 +35,14 @@ PRESETS: dict[str, dict[str, str]] = {
 }
 
 ENV_FILES = ("~/.config/skydive-lite/.env", "~/.hermes/.env")
+
+
+class StreamAborted(RuntimeError):
+    """chat_stream was cancelled by its should_abort callback (e.g. the user started speaking)."""
+
+    def __init__(self, partial: ChatResult):
+        super().__init__("stream aborted")
+        self.partial = partial
 
 
 class ProviderError(RuntimeError):
@@ -82,8 +91,11 @@ class OpenAICompat:
     max_retries: int = 3
     name: str = "openai-compat"
 
-    def chat(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
-             max_tokens: int = 1500, temperature: float | None = 0.0) -> ChatResult:
+    _idle: list[http.client.HTTPConnection] = field(default_factory=list, repr=False)
+
+    # ------------------------------------------------------------ requests
+    def _body(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, max_tokens: int,
+              temperature: float | None) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self.model, "messages": messages, "max_tokens": max_tokens}
         if temperature is not None:
             body["temperature"] = temperature
@@ -91,7 +103,11 @@ class OpenAICompat:
             body["tools"] = tools
             body["tool_choice"] = "auto"
         body.update(self.extra)
-        data = self._post("/chat/completions", body)
+        return body
+
+    def chat(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
+             max_tokens: int = 1500, temperature: float | None = 0.0) -> ChatResult:
+        data = self._post("/chat/completions", self._body(messages, tools, max_tokens, temperature))
         try:
             choice = data["choices"][0]
             msg = choice["message"]
@@ -111,36 +127,148 @@ class OpenAICompat:
                           latency_s=data.get("_latency", 0.0), finish_reason=choice.get("finish_reason"),
                           raw_message=msg)
 
-    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        url = self.base_url.rstrip("/") + path
+    def chat_stream(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
+                    max_tokens: int = 1500, temperature: float | None = 0.0,
+                    on_call: Callable[[dict[str, Any], str], None] | None = None,
+                    should_abort: Callable[[], bool] | None = None) -> ChatResult:
+        """Streamed chat completion. `on_call(call, text_so_far)` fires as soon as each tool call is complete,
+        so the caller can act while the model is still writing the next calls."""
+        body = self._body(messages, tools, max_tokens, temperature)
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+        t0 = time.time()
+        conn, resp = self._open("/chat/completions", body)
+        text, reasoning, finish = [], [], None
+        calls: list[dict[str, Any]] = []
+        emitted = 0
+        usage: dict[str, Any] = {}
+
+        def emit_until(n: int) -> None:
+            nonlocal emitted
+            while emitted < n:
+                c = calls[emitted]
+                emitted += 1
+                if on_call is not None:
+                    on_call(c, "".join(text))
+
+        try:
+            for raw in resp:
+                if should_abort is not None and should_abort():
+                    conn.close()
+                    raise StreamAborted(ChatResult(text="".join(text), tool_calls=calls[:emitted], usage=Usage(),
+                                                   latency_s=time.time() - t0, finish_reason="aborted"))
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                for ch in chunk.get("choices") or []:
+                    finish = ch.get("finish_reason") or finish
+                    d = ch.get("delta") or {}
+                    if d.get("content"):
+                        text.append(d["content"] if isinstance(d["content"], str) else "")
+                    if d.get("reasoning_content"):
+                        reasoning.append(d["reasoning_content"])
+                    for tc in d.get("tool_calls") or []:
+                        i = tc.get("index")
+                        if i is None:
+                            i = len(calls) if (tc.get("id") and all(c["id"] != tc["id"] for c in calls)) else len(calls) - 1
+                        while len(calls) <= i:
+                            calls.append({"id": "", "name": "", "arguments": ""})
+                        emit_until(i)                     # everything before index i is finished
+                        fn = tc.get("function") or {}
+                        c = calls[i]
+                        c["id"] = c["id"] or tc.get("id") or f"call_{i}"
+                        c["name"] = c["name"] or fn.get("name") or ""
+                        args = fn.get("arguments")
+                        if args is not None:
+                            c["arguments"] += args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            self._release(conn)
+        except StreamAborted:
+            raise
+        except BaseException:
+            conn.close()
+            raise
+        emit_until(len(calls))
+        content = "".join(text)
+        msg: dict[str, Any] = {"role": "assistant", "content": content or None}
+        if reasoning:
+            msg["reasoning_content"] = "".join(reasoning)
+        return ChatResult(text=content, tool_calls=calls, usage=parse_usage(usage), latency_s=time.time() - t0,
+                          finish_reason=finish, raw_message=msg)
+
+    # ------------------------------------------------------------ transport (keep-alive)
+    def _new_conn(self) -> http.client.HTTPConnection:
+        u = urllib.parse.urlsplit(self.base_url)
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        return cls(u.hostname or "", u.port, timeout=self.timeout)
+
+    def _release(self, conn: http.client.HTTPConnection) -> None:
+        if len(self._idle) < 4:
+            self._idle.append(conn)
+        else:
+            conn.close()
+
+    def _open(self, path: str, body: dict[str, Any]) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+        """POST with retries; returns the open connection and a 200 response (caller reads it, then releases)."""
+        u = urllib.parse.urlsplit(self.base_url)
+        url_path = (u.path.rstrip("/") + path) or path
         payload = json.dumps(body, ensure_ascii=False).encode()
         headers = {"content-type": "application/json"}
         if self.api_key:
             headers["authorization"] = "Bearer " + self.api_key
         delay = 2.0
-        for attempt in range(self.max_retries + 1):
-            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-            t0 = time.time()
+        attempt = 0
+        while True:
+            reused = bool(self._idle)
+            conn = self._idle.pop() if reused else self._new_conn()
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    data = json.loads(r.read().decode("utf-8"))
-                data["_latency"] = time.time() - t0
-                return data
-            except urllib.error.HTTPError as e:
-                text = redact(e.read().decode("utf-8", "replace"), self.api_key)
-                if e.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                    ra = e.headers.get("retry-after")
-                    time.sleep(float(ra) if ra and ra.replace(".", "").isdigit() else delay)
-                    delay *= 2
-                    continue
-                raise ProviderError(f"HTTP {e.code} from {url}: {text[:600]}", e.code, text) from None
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                conn.request("POST", url_path, payload, headers)
+                resp = conn.getresponse()
+            except (http.client.HTTPException, OSError) as e:
+                conn.close()
+                if reused:
+                    continue                       # stale keep-alive socket: retry at once on a fresh one
                 if attempt < self.max_retries:
+                    attempt += 1
                     time.sleep(delay)
                     delay *= 2
                     continue
-                raise ProviderError(f"cannot reach {url}: {e}") from None
-        raise ProviderError("unreachable")
+                raise ProviderError(f"cannot reach {self.base_url}{path}: {e}") from None
+            if resp.status == 200:
+                return conn, resp
+            text = redact(resp.read().decode("utf-8", "replace"), self.api_key)
+            self._release(conn)
+            if resp.status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                attempt += 1
+                ra = resp.getheader("retry-after")
+                time.sleep(float(ra) if ra and ra.replace(".", "").isdigit() else delay)
+                delay *= 2
+                continue
+            if resp.status == 400 and "stream_options" in body and "stream_options" in text:
+                body = {k: v for k, v in body.items() if k != "stream_options"}   # some servers reject it
+                payload = json.dumps(body, ensure_ascii=False).encode()
+                continue
+            raise ProviderError(f"HTTP {resp.status} from {self.base_url}{path}: {text[:600]}", resp.status, text)
+
+    def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        t0 = time.time()
+        conn, resp = self._open(path, body)
+        try:
+            data = json.loads(resp.read().decode("utf-8"))
+        except BaseException:
+            conn.close()
+            raise
+        self._release(conn)
+        data["_latency"] = time.time() - t0
+        return data
 
 
 def parse_usage(u: dict[str, Any]) -> Usage:

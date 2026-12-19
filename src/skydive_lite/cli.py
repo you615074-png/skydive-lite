@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import tomllib
 from typing import Any
 
@@ -30,8 +31,16 @@ def load_profile(name: str | None) -> dict[str, Any]:
     return dict(prof)
 
 
-def make_client(a: argparse.Namespace) -> tuple[OpenAICompat, dict[str, Any]]:
+def make_client(a: argparse.Namespace) -> tuple[Any, dict[str, Any]]:
     prof = load_profile(a.profile)
+    rt_url = getattr(a, "realtime_url", None) or prof.get("realtime_url")
+    if rt_url:     # experimental realtime backend (OpenAI Realtime protocol over WebSocket)
+        from .realtime import RealtimeBrain
+        key_env = a.api_key_env or prof.get("api_key_env") or "OPENAI_API_KEY"
+        key = lookup_key(key_env)
+        if not key:
+            raise SystemExit(f"找不到 API Key：请设置环境变量 {key_env}")
+        return RealtimeBrain(url=rt_url, api_key=key, model=a.model or prof.get("model") or "realtime"), prof
     preset_name = a.provider or prof.get("preset")
     preset = PRESETS.get(preset_name or "", {})
     if preset_name and not preset:
@@ -53,7 +62,7 @@ def make_client(a: argparse.Namespace) -> tuple[OpenAICompat, dict[str, Any]]:
     return client, prof
 
 
-def get_caps(client: OpenAICompat, a: argparse.Namespace, prof: dict[str, Any], img_w: int, img_h: int) -> Capabilities:
+def get_caps(client: Any, a: argparse.Namespace, prof: dict[str, Any], img_w: int, img_h: int) -> Capabilities:
     from .probe import load_cached, run_probe, save_cached
     codec = getattr(a, "mode", None) or prof.get("mode") or "auto"
     caps = None if getattr(a, "reprobe", False) else load_cached(client.base_url, client.model, img_w, img_h, codec)
@@ -153,6 +162,67 @@ def cmd_run(a: argparse.Namespace) -> None:
             d.stop()
 
 
+def cmd_live(a: argparse.Namespace) -> None:
+    from . import native
+    from .agent import RunConfig
+    from .desktop import CuaDriver, Desktop, screen_locked
+    from .live import Inbox, LineInput, LiveSession, Speaker, Transcriber, VoiceInput, find_whisper_model
+    client, prof = make_client(a)
+    if screen_locked():
+        raise SystemExit("屏幕已锁定，解锁后再运行。")
+    d = CuaDriver(permission_mode=a.permission_mode)
+    d.start()
+    desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, use_native=True)
+    if not native.available():
+        print("!! 当前终端没有“辅助功能”权限，退回 cua-driver（慢）。")
+    inbox, speaker = Inbox(), Speaker(enabled=not a.no_speak)
+    sources: list = []
+    stt = None
+    try:
+        caps = get_caps(client, a, prof, 1280, 720)
+        print("== " + summarize_caps(caps))
+        if a.voice:
+            model = find_whisper_model(a.whisper_model)
+            if not model:
+                raise SystemExit("找不到 whisper.cpp 模型（ggml-*.bin），用 --whisper-model 指定")
+            stt = Transcriber(model)
+            t = time.time()
+            stt.start()
+            print(f"== 语音识别：whisper.cpp {os.path.basename(model)}"
+                  f"（{'常驻服务' if stt.port else '命令行'}，启动 {time.time() - t:.1f}s），输入：{a.voice}")
+            sources.append(VoiceInput(inbox, stt, a.voice, speaker))
+        if a.script is not None:
+            sources.append(LineInput(inbox, script=a.script))
+        if not sources or a.stdin:
+            sources.append(LineInput(inbox))
+            print("== 直接输入指令后回车；执行中可以随时输入新指令插话，输入“停”打断，输入“退出”结束。")
+        for s in sources:
+            s.start()
+
+        def make_cfg(task: str) -> RunConfig:
+            return RunConfig(task=task, max_steps=a.steps, use_tools=caps.tools, keep_frames=a.keep_frames,
+                             guard=not a.no_guard)
+        sess = LiveSession(client, desk, caps, make_cfg, inbox, speaker, fast_path=not a.no_fast,
+                           sources=sources, idle_exit_s=a.idle_exit, watch=not a.no_watch)
+        recs = sess.run()
+        print("\n== 会话记录（从说完/输入完到第一个动作，以及总耗时）")
+        for r in recs:
+            first = f"{r.seconds_to_first_action:.2f}s" if r.seconds_to_first_action is not None else "-"
+            print(f"  [{r.path:5s}] {r.status:11s} 首动作 {first:>6s}  总 {r.seconds_total:5.1f}s  {r.text[:40]}")
+        if sess.watcher is not None:
+            print(f"== 后台画面采样 {sess.watcher.samples} 次；{sess.reused} 条指令直接用了预先采到的画面")
+    finally:
+        for s in sources:
+            if hasattr(s, "stop"):
+                s.stop()
+        if stt is not None:
+            stt.close()
+        speaker.stop()
+        desk.close()
+        if not a.keep_daemon:
+            d.stop()
+
+
 def add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--profile", help="~/.config/skydive-lite/config.toml 里的 profile 名")
     p.add_argument("--provider", help="预设：" + ", ".join(PRESETS))
@@ -162,6 +232,7 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--extra", help='合并进请求体的 JSON，例如 \'{"thinking":{"type":"disabled"}}\'')
     p.add_argument("--coord-mode", choices=["pixel", "norm1000", "norm1", "fitted"], help="强制指定坐标格式")
     p.add_argument("--mode", choices=["auto", "tools", "text"], default=None, help="动作编码：工具调用或文本命令")
+    p.add_argument("--realtime-url", help="实验性：实时接口（OpenAI Realtime 协议）的 wss:// 地址，代替 chat completions")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -188,6 +259,25 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-native", action="store_true", help="不直接发系统输入事件，全部走 cua-driver（慢）")
     p.add_argument("--no-guard", action="store_true", help="关闭系统弹窗/验证码/支付页面的自动停止（不建议）")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("live", help="实时会话：持续接收语音/文字指令，执行中可插话、打断")
+    add_model_args(p)
+    p.add_argument("--voice", help="语音输入：mic（默认麦克风）、mic:设备号，或音频文件路径（按实时速度播放，用于测试）")
+    p.add_argument("--whisper-model", help="whisper.cpp 模型文件（ggml-*.bin），默认自动查找")
+    p.add_argument("--script", help='测试用的定时指令，例如 "0:打开计算器; 5:点 7"')
+    p.add_argument("--stdin", action="store_true", help="同时从终端读取文字指令")
+    p.add_argument("--idle-exit", type=float, default=None, help="输入源结束后空闲多少秒退出（测试用）")
+    p.add_argument("--no-speak", action="store_true", help="不用语音播报结果")
+    p.add_argument("--no-fast", action="store_true", help="关闭本地快速通道（所有指令都交给模型）")
+    p.add_argument("--no-watch", action="store_true", help="关闭空闲时的后台画面采样")
+    p.add_argument("--no-guard", action="store_true")
+    p.add_argument("--steps", type=int, default=20)
+    p.add_argument("--max-edge", type=int, default=1280)
+    p.add_argument("--min-edge", type=int, default=768)
+    p.add_argument("--keep-frames", action="store_true")
+    p.add_argument("--keep-daemon", action="store_true")
+    p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
+    p.set_defaults(fn=cmd_live)
 
     p = sub.add_parser("probe", help="探测模型能力（视觉/工具/坐标格式）")
     add_model_args(p)
