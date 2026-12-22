@@ -74,6 +74,7 @@ class Element:
     frame: tuple[float, float, float, float]   # x, y, w, h in capture pixels
     token: str | None = None
     pid: int | None = None
+    enabled: bool = True
 
     @property
     def center(self) -> tuple[float, float]:
@@ -94,6 +95,7 @@ class Frame:
     offset_x: int = 0   # where the image's (0,0) sits on the full screen, in capture pixels (window crops)
     offset_y: int = 0
     region: str = "screen"   # "screen" or "window"
+    live: bool = False       # taken from the window stream (already settled, nothing else on screen in it)
 
 
 @dataclass
@@ -105,6 +107,8 @@ class Observation:
     window_title: str = ""
     changed: bool = True
     note: str = ""
+    pid: int | None = None       # process that owns the window in the frame
+    in_front: bool = True        # False: the window lies behind the app the user is in
     system_prompt: str = ""      # process name of an on-screen macOS permission/auth prompt, if any
 
     def element(self, idx: int) -> Element | None:

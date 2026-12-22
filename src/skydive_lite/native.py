@@ -419,6 +419,16 @@ def capture() -> Shot | None:
     return Shot(img) if img else None
 
 
+def capture_window(window_id: int, x: float, y: float, w: float, h: float) -> Shot | None:
+    """Capture one window (points rect) without anything that covers it. None if macOS no longer offers this."""
+    fn = getattr(_cg, "CGWindowListCreateImage", None) if capture_available() else None
+    if fn is None:
+        return None
+    fn.restype, fn.argtypes = _VP, [_Rect, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+    img = fn(_Rect(_Pt(x, y), _Size(w, h)), 8, window_id, 8)      # IncludingWindow only, best resolution
+    return Shot(img) if img else None
+
+
 def display_points() -> tuple[float, float]:
     r = _cg.CGDisplayBounds(_cg.CGMainDisplayID())
     return r.size.width, r.size.height

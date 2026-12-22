@@ -325,7 +325,10 @@ class LineInput(threading.Thread):
 
 # ------------------------------------------------------------------ continuous screen sampling
 class ScreenWatcher(threading.Thread):
-    """Keeps a fresh observation (screenshot + element list) while the session is idle (~2 fps).
+    """Keeps a fresh observation (screenshot + element list) while the session is idle.
+
+    With the resident helper this is event driven: the window is streamed, and we look again only when the picture,
+    the front app or the window layout changed. Without it, the screen is sampled at ~2 fps.
 
     A command can then act on what is already on screen instead of first capturing it: the fast path clicks in
     tens of milliseconds, and the model's first request skips one observation. Paused while acting, because the
@@ -340,23 +343,44 @@ class ScreenWatcher(threading.Thread):
         self.stopped = threading.Event()
         self.latest: Any = None
         self.latest_at = 0.0
+        self.latest_event = -1          # stream event number the latest observation is based on
         self.samples = 0
 
     def run(self) -> None:
         while not self.stopped.is_set():
             if not self.active.wait(0.1):
                 continue
+            eyes = self._eyes()
+            if eyes is not None and eyes.user_stopped:
+                self.stopped.wait(0.5)          # "Stop Sharing" was clicked: no more looking on our own initiative
+                continue
+            if self._up_to_date():
+                eyes.wait_event(self.latest_event, 0.5)
+                continue
             with self.lock:
                 if not self.active.is_set():
                     continue
+                seen = eyes.events if eyes is not None else -1
                 try:
                     obs = self.env.observe(0)
                 except Exception:
                     obs = None
                 if obs is not None:
-                    self.latest, self.latest_at = obs, time.time()
+                    self.latest, self.latest_at, self.latest_event = obs, time.time(), seen
                     self.samples += 1
-            self.stopped.wait(self.interval)
+            if eyes is None or not eyes.watching or obs is None:
+                self.stopped.wait(self.interval)
+
+    def _eyes(self) -> Any:
+        """The helper, if it is streaming or can."""
+        eyes = getattr(self.env, "eyes", None)
+        return eyes if eyes is not None and eyes.alive and (eyes.can_see or eyes.user_stopped) else None
+
+    def _up_to_date(self) -> bool:
+        """Streaming, and nothing visible happened since the latest observation."""
+        eyes = self._eyes()
+        return (eyes is not None and bool(eyes.watching) and self.latest is not None
+                and eyes.events == self.latest_event and not self.env.scene_changed())
 
     def resume(self) -> None:
         self.active.set()
@@ -365,7 +389,8 @@ class ScreenWatcher(threading.Thread):
         """Stop sampling and return the latest observation if it is fresh enough, else None."""
         self.active.clear()
         with self.lock:                     # wait for an in-flight sample to finish
-            fresh = self.latest is not None and time.time() - self.latest_at <= self.max_age
+            fresh = self.latest is not None and (self._up_to_date() if self._eyes() is not None else
+                                                 time.time() - self.latest_at <= self.max_age)
             obs, self.latest = (self.latest if fresh else None), None
             return obs
 
@@ -423,8 +448,8 @@ class LiveSession:
         self.idle_exit_s = idle_exit_s
         self.records: list[TurnRecord] = []
         self.watcher = ScreenWatcher(desk) if watch else None
-        self.memory: list[str] = []
-        self.reused = 0                      # commands served from the watcher's pre-captured observation          # short summaries of finished tasks, carried into the next task
+        self.memory: list[str] = []          # short summaries of finished tasks, carried into the next task
+        self.reused = 0                      # commands served from the watcher's pre-captured observation
 
     def _sources_done(self) -> bool:
         return bool(self.sources) and all(s.finished.is_set() for s in self.sources)
@@ -462,7 +487,13 @@ class LiveSession:
             self.env.first_action_at = None
             t0 = u.t_said
             cached = self.watcher.pause() if self.watcher is not None else None
-            obs = cached if cached is not None else self.env.observe(0)
+            try:
+                obs = cached if cached is not None else self.env.observe(0)
+            except Exception as e:                  # e.g. the window cannot be captured: say so, keep the session
+                self.log(f"!! 看不到屏幕：{e}")
+                self.speaker.say("我看不到要操作的窗口。")
+                self.records.append(TurnRecord(text, u.source, "model", "error", None, time.time() - t0, str(e)))
+                continue
             acts = quick_action(text, obs) if self.fast_path else None
             if acts:
                 self.reused += cached is not None

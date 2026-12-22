@@ -1,0 +1,330 @@
+// eyes: resident helper that streams a window, reads its accessibility tree and presses controls in the background.
+//
+// Built on first use by helper.py (swiftc) and driven over pipes. It has no policy of its own: which windows may be
+// watched or pressed is decided in desktop.py. It exits when stdin closes, so it cannot outlive its parent.
+//
+// stdin : one JSON object per line, {"id": n, "op": "...", ...}
+// stdout: messages [u8 kind][u32le length][payload]
+//   'J'  JSON: {"id": n, ...} is a reply, {"event": "..."} is unsolicited
+//   'T'  a frame arrived: u32 gen, u32 seq, u64 uptime_ns, u32 delta, then a 160x100 grey thumbnail
+//        (delta = thumbnail pixels that differ from the previous frame)
+//   'I'  image reply: u32 id, u32 gen, u32 seq, u64 uptime_ns, u32 delta, 160x100 thumbnail, JPEG
+import AppKit
+import ApplicationServices
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+// Window number of an AX window. Undocumented but long stable (used by every macOS window manager); if it ever
+// disappears the linker fails, helper.py reports it and the caller falls back to cua-driver.
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ e: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+let TW = 160, TH = 100
+
+// ------------------------------------------------------------------ output
+let outLock = NSLock()
+func emit(_ kind: Character, _ payload: Data) {
+    var m = Data(capacity: payload.count + 5)
+    m.append(kind.asciiValue!)
+    withUnsafeBytes(of: UInt32(payload.count).littleEndian) { m.append(contentsOf: $0) }
+    m.append(payload)
+    outLock.lock(); defer { outLock.unlock() }
+    m.withUnsafeBytes { p in
+        var off = 0
+        while off < p.count {
+            let n = write(1, p.baseAddress! + off, p.count - off)
+            if n <= 0 { exit(0) }
+            off += n
+        }
+    }
+}
+func reply(_ id: Int, _ d: [String: Any]) {
+    var d = d; d["id"] = id
+    emit("J", (try? JSONSerialization.data(withJSONObject: d)) ?? Data("{\"id\":\(id),\"error\":\"encode\"}".utf8))
+}
+extension Data {
+    mutating func le<T: FixedWidthInteger>(_ v: T) { Swift.withUnsafeBytes(of: v.littleEndian) { append(contentsOf: $0) } }
+}
+
+// ------------------------------------------------------------------ video stream
+struct Shot { var buf: CVPixelBuffer; var gen: UInt32; var seq: UInt32; var t: UInt64; var delta: UInt32; var thumb: [UInt8] }
+
+final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    let q = DispatchQueue(label: "frames", qos: .userInteractive)
+    let lock = NSLock()
+    var stream: SCStream?
+    var gen: UInt32 = 0, seq: UInt32 = 0
+    var last: Shot?
+    var known: [CGWindowID: SCWindow] = [:]
+    var display: SCDisplay?
+
+    func watch(ids: [CGWindowID], rect: CGRect, fps: Int32) async throws -> [String: Any] {
+        if display == nil || ids.contains(where: { known[$0] == nil }) {
+            let c = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            known = Dictionary(c.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { a, _ in a })
+            display = c.displays.first { $0.displayID == CGMainDisplayID() } ?? c.displays.first
+        }
+        guard let display else { throw NSError(domain: "eyes", code: 1, userInfo: [NSLocalizedDescriptionKey: "no display"]) }
+        let wins = ids.compactMap { known[$0] }
+        guard wins.count == ids.count else { throw NSError(domain: "eyes", code: 2, userInfo: [NSLocalizedDescriptionKey: "window gone"]) }
+        await stop()
+        // Only the listed windows are composited: whatever covers them on screen is never captured.
+        let filter = SCContentFilter(display: display, including: wins)
+        let k = CGFloat(filter.pointPixelScale)
+        let cfg = SCStreamConfiguration()
+        cfg.sourceRect = rect.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        cfg.width = max(2, Int((rect.width * k).rounded())); cfg.height = max(2, Int((rect.height * k).rounded()))
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: fps)
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = false
+        cfg.queueDepth = 4
+        let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: q)
+        let g: UInt32 = lock.withLock { gen += 1; last = nil; stream = s; return gen }
+        try await s.startCapture()
+        return ["ok": true, "gen": Int(g), "w": cfg.width, "h": cfg.height]
+    }
+
+    func stop() async {
+        let s: SCStream? = lock.withLock { let s = stream; stream = nil; last = nil; return s }
+        if let s { try? await s.stopCapture() }
+    }
+
+    func stream(_ s: SCStream, didStopWithError e: Error) {
+        let mine = lock.withLock { () -> Bool in if stream === s { stream = nil; last = nil; return true }; return false }
+        let byUser = (e as? SCStreamError)?.code == .userStopped       // "Stop Sharing" in the menu bar
+        if mine { emit("J", Data("{\"event\":\"stream_stopped\",\"by_user\":\(byUser)}".utf8)) }
+    }
+
+    func stream(_ s: SCStream, didOutputSampleBuffer b: CMSampleBuffer, of t: SCStreamOutputType) {
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        guard t == .screen, let at = (CMSampleBufferGetSampleAttachmentsArray(b, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first,
+              let raw = at[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete, let pb = b.imageBuffer else { return }
+        let th = thumb(pb)
+        lock.lock()
+        guard s === stream else { lock.unlock(); return }
+        var delta = UInt32(TW * TH)
+        if let l = last { delta = 0; for i in 0..<th.count where abs(Int(th[i]) - Int(l.thumb[i])) > 24 { delta += 1 } }
+        seq &+= 1
+        let shot = Shot(buf: pb, gen: gen, seq: seq, t: now, delta: delta, thumb: th)
+        last = shot
+        lock.unlock()
+        var d = Data(capacity: 24 + th.count)
+        d.le(shot.gen); d.le(shot.seq); d.le(shot.t); d.le(shot.delta); d.append(contentsOf: th)
+        emit("T", d)
+    }
+
+    /// Grey thumbnail: mean of a few samples per cell. Cheap enough to run on every frame.
+    func thumb(_ pb: CVPixelBuffer) -> [UInt8] {
+        CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), stride = CVPixelBufferGetBytesPerRow(pb)
+        let p = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: UInt8.self)
+        var out = [UInt8](repeating: 0, count: TW * TH)
+        let nx = max(1, min(6, w / TW)), ny = max(1, min(6, h / TH))
+        for ty in 0..<TH {
+            for tx in 0..<TW {
+                var sum = 0
+                for j in 0..<ny {
+                    let row = p + min(h - 1, (ty * h + j * h / ny) / TH) * stride
+                    for i in 0..<nx {
+                        let q = row + min(w - 1, (tx * w + i * w / nx) / TW) * 4
+                        sum += Int(q[0]) * 29 + Int(q[1]) * 150 + Int(q[2]) * 77
+                    }
+                }
+                out[ty * TW + tx] = UInt8((sum / (nx * ny)) >> 8)
+            }
+        }
+        return out
+    }
+
+    /// Latest frame, cropped (stream pixels) and scaled, as JPEG.
+    func grab(_ id: Int, out: (Int, Int)?, crop: CGRect?, quality: Double) {
+        guard let s = lock.withLock({ last }) else { return reply(id, ["ok": false, "error": "no frame yet"]) }
+        CVPixelBufferLockBaseAddress(s.buf, .readOnly); defer { CVPixelBufferUnlockBaseAddress(s.buf, .readOnly) }
+        let w = CVPixelBufferGetWidth(s.buf), h = CVPixelBufferGetHeight(s.buf)
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let info = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let src = CGContext(data: CVPixelBufferGetBaseAddress(s.buf), width: w, height: h, bitsPerComponent: 8,
+                                  bytesPerRow: CVPixelBufferGetBytesPerRow(s.buf), space: cs, bitmapInfo: info),
+              var img = src.makeImage() else { return reply(id, ["ok": false, "error": "image"]) }
+        if let crop, let c = img.cropping(to: crop) { img = c }
+        if let (ow, oh) = out, ow != img.width || oh != img.height,
+           let ctx = CGContext(data: nil, width: ow, height: oh, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: info) {
+            ctx.interpolationQuality = .high
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: ow, height: oh))
+            if let i = ctx.makeImage() { img = i }
+        }
+        let jpg = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(jpg, UTType.jpeg.identifier as CFString, 1, nil) else { return reply(id, ["ok": false, "error": "jpeg"]) }
+        CGImageDestinationAddImage(dst, img, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        CGImageDestinationFinalize(dst)
+        var d = Data(capacity: 28 + s.thumb.count + jpg.length)
+        d.le(UInt32(id)); d.le(s.gen); d.le(s.seq); d.le(s.t); d.le(s.delta); d.append(contentsOf: s.thumb); d.append(jpg as Data)
+        emit("I", d)
+    }
+}
+
+// ------------------------------------------------------------------ accessibility
+var lists: [(gen: Int, els: [AXUIElement])] = []      // the last few element lists; tokens are "e<gen>:<index>"
+var listGen = 0
+var awakened: Set<pid_t> = []
+let attrs = ["AXRole", "AXDescription", "AXTitle", "AXValue", "AXPosition", "AXSize", "AXEnabled", "AXChildren", "AXSubrole"]
+
+let named: Set<String> = ["AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXPopUpButton", "AXMenuButton", "AXRadioButton", "AXComboBox", "AXImage"]
+
+func get(_ e: AXUIElement, _ a: [String]) -> [AnyObject?] {
+    var v: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(e, a as CFArray, [], &v) == .success, let r = v as? [AnyObject] else { return a.map { _ in nil } }
+    return r.map { CFGetTypeID($0) == AXValueGetTypeID() && AXValueGetType($0 as! AXValue) == .axError ? nil : $0 }
+}
+func one(_ e: AXUIElement, _ a: String) -> AnyObject? { var v: CFTypeRef?; return AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success ? v : nil }
+func windowID(_ e: AXUIElement) -> CGWindowID { var i: CGWindowID = 0; return _AXUIElementGetWindow(e, &i) == .success ? i : 0 }
+func text(_ v: AnyObject?) -> String {
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    if let a = v as? NSAttributedString { return a.string }
+    return ""
+}
+
+/// Chromium browsers and Electron apps expose page content only after being asked. Returns true if we just asked.
+var chromium: [pid_t: AXUIElement] = [:]      // browsers whose accessibility mode we switched on
+func wake(_ app: AXUIElement, _ pid: pid_t) -> Bool {
+    if AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success { return true }   // Electron
+    let b = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+    guard ["com.google.Chrome", "org.chromium.", "com.microsoft.edgemac", "com.brave.Browser", "com.vivaldi.", "com.operasoftware.", "company.thebrowser."].contains(where: b.hasPrefix),
+          (one(app, "AXEnhancedUserInterface") as? Bool) != true else { return false }
+    AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)     // Chrome obeys but may report an error
+    chromium[pid] = app
+    return true
+}
+func leave() -> Never {
+    for (_, app) in chromium { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+    exit(0)
+}
+
+func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, budget: Double) {
+    let t0 = Date()
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 1.0)
+    let waking = awakened.insert(pid).inserted && wake(app, pid)
+    var root: AXUIElement?
+    for w in one(app, "AXWindows") as? [AXUIElement] ?? [] {
+        if windowID(w) == window { root = w; break }
+        // a sheet (save dialog etc.) has its own window number but lives inside its parent's tree
+        for c in one(w, "AXChildren") as? [AXUIElement] ?? [] where text(one(c, "AXRole")) == "AXSheet" && windowID(c) == window { root = c; break }
+        if root != nil { break }
+    }
+    guard let root else { return reply(id, ["ok": false, "error": "no accessibility window"]) }
+    var els: [AXUIElement] = [], out: [[String: Any]] = [], visited = 0, cut = false, page = false
+    var t1 = t0
+    func fin(_ x: CGFloat) -> CGFloat { x.isFinite ? x : 0 }
+    func walk(_ e: AXUIElement, _ depth: Int, _ clip: CGRect) {
+        if out.count >= limit || visited >= 6000 || Date().timeIntervalSince(t1) > budget { cut = true; return }
+        visited += 1
+        let v = get(e, attrs)
+        var p = CGPoint.zero, s = CGSize.zero
+        if let x = v[4] { AXValueGetValue(x as! AXValue, .cgPoint, &p) }
+        if let x = v[5] { AXValueGetValue(x as! AXValue, .cgSize, &s) }
+        p = CGPoint(x: fin(p.x), y: fin(p.y)); s = CGSize(width: fin(s.width), height: fin(s.height))
+        let role = v[0] as? String ?? "", f = CGRect(origin: p, size: s)
+        if role == "AXWebArea", !((v[7] as? [AXUIElement]) ?? []).isEmpty { page = true }
+        // scrolled-out rows and page parts: skip the whole subtree (this is what keeps long pages fast)
+        // (Chrome reports scrolled-out nodes as 1 pixel slivers on the edge of the page)
+        if s.width > 0, s.height > 0, !f.intersects(clip) || s.width < 2 || s.height < 2 { return }
+        let secure = v[8] as? String == "AXSecureTextField"
+        var label = text(v[1])
+        if label.isEmpty, text(v[2]).isEmpty, s.width > 0, named.contains(role) {
+            let x = get(e, ["AXPlaceholderValue", "AXHelp"]); label = x.lazy.map(text).first { !$0.isEmpty } ?? ""
+        }
+        out.append(["role": secure ? "AXSecureTextField" : role, "label": label, "title": text(v[2]), "value": secure ? "•" : text(v[3]),
+                    "enabled": (v[6] as? Bool) ?? true, "frame": ["x": p.x, "y": p.y, "w": s.width, "h": s.height],
+                    "element_token": "e\(listGen):\(els.count)"])
+        els.append(e)
+        if depth < 60 { for c in (v[7] as? [AXUIElement]) ?? [] { walk(c, depth + 1, clip) } }
+    }
+    listGen += 1
+    walk(root, 0, clip)
+    var before = -1
+    while waking, !page || out.count != before, Date().timeIntervalSince(t0) < 2.0 {     // the page tree arrives in pieces
+        before = out.count
+        usleep(150_000); els = []; out = []; visited = 0; cut = false; t1 = Date()
+        walk(root, 0, clip)
+    }
+    // open menus: the menu bar (always listed, like cua-driver does) and context menus hang off the application
+    let everywhere = CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5)
+    if let bar = one(app, "AXMenuBar") {
+        for item in one(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? [] {
+            if (one(item, "AXSelected") as? Bool) == true { walk(item, 0, everywhere) }
+        }
+    }
+    for c in one(app, "AXChildren") as? [AXUIElement] ?? [] where text(one(c, "AXRole")) == "AXMenu" { walk(c, 0, everywhere) }
+    lists.append((listGen, els)); if lists.count > 4 { lists.removeFirst() }
+    reply(id, ["ok": true, "elements": out, "truncated": cut, "ms": Date().timeIntervalSince(t0) * 1000])
+}
+
+func press(_ id: Int, token: String) {
+    let p = token.dropFirst().split(separator: ":").compactMap { Int($0) }
+    guard p.count == 2, let l = lists.first(where: { $0.gen == p[0] }), p[1] < l.els.count else { return reply(id, ["result": "gone"]) }
+    let t0 = Date(), e = l.els[p[1]]
+    AXUIElementSetMessagingTimeout(e, 0.6)
+    let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
+    let res: String
+    switch r {
+    case .success: res = "done"
+    case .cannotComplete: res = "unsure"          // delivered, no answer in time (typical when it opens a menu)
+    case .invalidUIElement: res = "gone"
+    default: res = "unsupported"                  // nothing happened: the caller may click instead
+    }
+    reply(id, ["result": res, "err": Int(r.rawValue), "ms": Date().timeIntervalSince(t0) * 1000])
+}
+
+// ------------------------------------------------------------------ commands
+signal(SIGPIPE, SIG_IGN)
+let nsapp = NSApplication.shared
+nsapp.setActivationPolicy(.prohibited)
+let eyes = Eyes()
+
+func rect(_ v: Any?) -> CGRect? {
+    guard let a = v as? [Double], a.count == 4 else { return nil }
+    return CGRect(x: a[0], y: a[1], width: a[2], height: a[3])
+}
+func handle(_ m: [String: Any]) {
+    let id = m["id"] as? Int ?? 0
+    switch m["op"] as? String ?? "" {
+    case "list":
+        list(id, pid: pid_t(m["pid"] as? Int ?? 0), window: CGWindowID(m["window"] as? Int ?? 0),
+             clip: rect(m["clip"]) ?? CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5), limit: m["limit"] as? Int ?? 1500, budget: m["budget"] as? Double ?? 1.0)
+    case "press": press(id, token: m["token"] as? String ?? "")
+    case "grab":
+        let o = m["out"] as? [Int]
+        eyes.grab(id, out: o.map { ($0[0], $0[1]) }, crop: rect(m["crop"]), quality: m["quality"] as? Double ?? 0.7)
+    case "watch":
+        let ids = (m["windows"] as? [Int] ?? []).map { CGWindowID($0) }, r = rect(m["rect"]) ?? .zero, fps = Int32(m["fps"] as? Int ?? 30)
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached {
+            do { reply(id, try await eyes.watch(ids: ids, rect: r, fps: fps)) } catch { eyes.known = [:]; reply(id, ["ok": false, "error": error.localizedDescription]) }
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 5) == .timedOut { reply(id, ["ok": false, "error": "stream start timed out"]) }
+    case "unwatch":
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached { await eyes.stop(); sem.signal() }
+        _ = sem.wait(timeout: .now() + 3); reply(id, ["ok": true])
+    default: reply(id, ["error": "unknown op"])
+    }
+}
+
+NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { _ in
+    emit("J", Data("{\"event\":\"front\"}".utf8))
+}
+reply(0, ["hello": 1, "ax": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess()])   // checks only, never prompts
+let reader = Thread {
+    while let l = readLine() {
+        if let m = try? JSONSerialization.jsonObject(with: Data(l.utf8)) as? [String: Any] { autoreleasepool { handle(m) } }
+    }
+    leave()
+}
+reader.stackSize = 8 << 20      // the tree walk is recursive
+reader.start()
+RunLoop.main.run()

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import coords, native
+from .helper import Eyes, HelperError
 from .imaging import changed_pixels, crop_png, model_size, png_size, thumbnail, to_model_jpeg
 from .types import Action, Capabilities, Element, Frame, Observation, Target
 
@@ -42,6 +43,10 @@ POPUP_LAYERS = {3, 8, 101}
 # Seconds to wait after the last action of a turn before observing again (by action kind).
 SETTLE_AFTER = {"click": 0.05, "double_click": 0.1, "right_click": 0.1, "key": 0.05, "type": 0.05, "scroll": 0.1,
                 "drag": 0.1, "open_app": 0.3, "wait": 0.0}   # observe() then waits until the screen is stable
+# Controls pressed through the accessibility API: works in the background and leaves the mouse alone. Text fields,
+# rows and plain images are not here on purpose, they need a real click (focus, selection).
+PRESS_ROLES = {"AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink",
+               "AXDisclosureTriangle", "AXTab"}
 CHANGED_MIN_PIXELS = 2   # thumbnail pixels that must differ before we call the screen "changed"
 
 
@@ -149,7 +154,8 @@ def select_elements(raw: list[dict[str, Any]], scale: float, screen_w: int, scre
             continue
         seen.add(key)
         out.append(Element(idx=len(out) + 1, role=role, label=label[:60], value=(value[:60] if value else None),
-                           frame=(x, y, w, h), token=e.get("element_token"), pid=pid))
+                           frame=(x, y, w, h), token=e.get("element_token"), pid=pid,
+                           enabled=e.get("enabled") is not False))
         if len(out) >= limit:
             break
     return out
@@ -176,11 +182,21 @@ class Desktop:
     """
 
     protect: set[str] = PROTECTED_APPS
+    eyes: Eyes | None = None
+    _worked: set[int] | frozenset[int] = frozenset()
 
     def __init__(self, driver: CuaDriver, max_edge: int = 1280, min_edge: int = 768, with_elements: bool = True,
                  dry_run: bool = False, view: str = "window", use_native: bool = True,
-                 protect: set[str] | None = None):
+                 protect: set[str] | None = None, eyes: Eyes | None = None):
         self.d = driver
+        self.eyes = eyes                              # resident helper; None -> screenshots + cua-driver only
+        self._worked = set()                          # apps this session has already operated (process ids)
+        self._acted_at = 0.0
+        self._pressed: tuple[Any, ...] | None = None  # control pressed since the last look
+        self._deaf: set[tuple[Any, ...]] = set()      # controls that ignore background presses: use the mouse
+        self._scene: tuple[Any, ...] | None = None
+        self._restarts = 0
+        self._front_pid: int | None = None
         self.protect = PROTECTED_APPS if protect is None else protect
         self.native = use_native
         self.max_edge, self.min_edge = max_edge, min_edge
@@ -202,6 +218,8 @@ class Desktop:
         self._pool.shutdown(wait=False)
         if self._shot is not None:
             self._shot.close()
+        if self.eyes is not None:
+            self.eyes.close()
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     # ------------------------------------------------------------- observe
@@ -277,6 +295,64 @@ class Desktop:
         return Frame(jpeg=jpeg, capture_w=cw, capture_h=ch, model_w=mw, model_h=mh, scale=self.scale,
                      thumb=thumbnail(src), offset_x=ox, offset_y=oy, region=kind)
 
+    def _behind_frame(self, win: dict[str, Any]) -> Frame:
+        """Without the stream: a window lying behind the user's own app, captured on its own. A crop of the screen
+        would contain whatever covers it, e.g. the user's conversation."""
+        dw, dh = native.display_points()
+        b = win["bounds"]
+        x0, y0 = max(0.0, b["x"]), max(0.0, b["y"])
+        w, h = min(dw, b["x"] + b["width"]) - x0, min(dh, b["y"] + b["height"]) - y0
+        shot = native.capture_window(win["window_id"], x0, y0, w, h) if w >= 40 and h >= 40 else None
+        if shot is None:
+            raise DriverError(f"「{win.get('app_name')}」被你正在用的窗口挡住，没法单独截取它。请先把它切到最前面。")
+        try:
+            k = shot.w / w
+            self.points_w, self.screen_px = dw, (round(dw * k), round(dh * k))
+            mw, mh, _ = model_size(shot.w, shot.h, self.max_edge, self.min_edge)
+            return Frame(jpeg=shot.jpeg(0, 0, shot.w, shot.h, mw, mh), capture_w=shot.w, capture_h=shot.h, model_w=mw,
+                         model_h=mh, scale=self.scale, thumb=shot.gray(0, 0, shot.w, shot.h),
+                         offset_x=round(x0 * k), offset_y=round(y0 * k), region="window")
+        finally:
+            shot.close()
+
+    def _stream_frame(self, wins: list[int], region_pts: dict[str, float], quiet: float, budget: float,
+                      big_only: bool) -> Frame | None:
+        """Frame from the live window stream once the picture is still, or None if there is no stream to use.
+        Only `wins` are in it: windows covering them (possibly the user's private ones) are never captured."""
+        eyes = self.eyes
+        if eyes is None or not eyes.can_see or self.view != "window":
+            return None
+        dw, dh = native.display_points()
+        x0, y0 = max(0.0, region_pts["x"]), max(0.0, region_pts["y"])
+        x1 = min(dw, region_pts["x"] + region_pts["width"])
+        y1 = min(dh, region_pts["y"] + region_pts["height"])
+        if x1 - x0 < 40 or y1 - y0 < 40:
+            return None
+        try:
+            px_w, px_h = eyes.watch(wins, (x0, y0, x1 - x0, y1 - y0))
+            k = px_w / (x1 - x0)
+            self.points_w, self.screen_px = dw, (round(dw * k), round(dh * k))
+            eyes.first_frame(1.0)
+            eyes.wait_quiet(quiet, budget, big_only)
+            mw, mh, _ = model_size(px_w, px_h, self.max_edge, self.min_edge)
+            pic = eyes.grab(out=(mw, mh))
+        except HelperError:
+            return None
+        return Frame(jpeg=pic.jpeg, capture_w=px_w, capture_h=px_h, model_w=mw, model_h=mh, scale=self.scale,
+                     thumb=pic.thumb, offset_x=round(x0 * k), offset_y=round(y0 * k), region="window", live=True)
+
+    def scene_changed(self) -> bool:
+        """Would observe() now look at another window, place or menu than last time? (~1 ms. What is *in* the
+        window is watched by the stream, a switch to another app is announced by the helper.)"""
+        return self._scene is None or self._scene_of(self._front_pid) != self._scene
+
+    def _scene_of(self, pid: int | None) -> tuple[Any, ...]:
+        win = self.front_window(pid) if pid else None
+        if win is None:
+            return ()
+        region, ids = self._region_and_ids(win, pid)
+        return (*ids, *region.values())
+
     def front_window(self, pid: int) -> dict[str, Any] | None:
         """The window the user is looking at: topmost normal window of the front app, or a panel above it."""
         ws = native.windows_front_to_back()
@@ -289,6 +365,9 @@ class Desktop:
                 return normal[0]         # e.g. a sandboxed app's Save panel, owned by a helper process
             if mine:
                 return mine[0]
+            # the user went back to their chat/terminal: stay with the app we were working in
+            if (busy := [w for w in normal if w.get("pid") in self._worked]):
+                return {**busy[0], "_not_front": True}
             if normal:
                 # front app has no window (e.g. TextEdit after closing its last document): what the user sees is
                 # the topmost window of some other app, so show that instead of the whole screen
@@ -303,8 +382,12 @@ class Desktop:
     def _with_popups(self, win: dict[str, Any], pid: int | None) -> dict[str, float]:
         """Window bounds grown to include the same app's open menus, popovers and floating panels,
         which are separate windows above it (menus: layer 101) and would otherwise be cropped away."""
+        return self._region_and_ids(win, pid)[0]
+
+    def _region_and_ids(self, win: dict[str, Any], pid: int | None) -> tuple[dict[str, float], list[int]]:
         b = dict(win["bounds"])
-        owner = {win.get("pid"), pid}
+        owner = {win.get("pid"), None if win.get("_not_front") else pid}
+        ids = [win.get("window_id")]
         for w in native.windows_front_to_back():
             wb = w["bounds"]
             if w.get("pid") in owner and w.get("layer") in POPUP_LAYERS and wb["width"] >= 20 and wb["height"] >= 20:
@@ -312,7 +395,8 @@ class Desktop:
                 x2 = max(b["x"] + b["width"], wb["x"] + wb["width"])
                 y2 = max(b["y"] + b["height"], wb["y"] + wb["height"])
                 b = {"x": x1, "y": y1, "width": x2 - x1, "height": y2 - y1}
-        return b
+                ids.append(w.get("window_id"))
+        return b, [i for i in ids if i is not None]
 
     def system_prompt_window(self) -> str:
         """Name of a process showing a macOS permission/authentication prompt *in front*, else ''.
@@ -329,7 +413,14 @@ class Desktop:
                 return ""          # reached a normal app window: anything below it is hidden
         return ""
 
+    def _revive(self) -> None:
+        """Restart the helper if it died (at most 3 times per session)."""
+        if self.eyes is not None and not self.eyes.alive and self._restarts < 3:
+            self._restarts += 1
+            self.eyes = Eyes.launch() or self.eyes
+
     def observe(self, step: int, _retry: bool = True) -> Observation:
+        self._revive()
         pid, app = front_app()
         try:
             win = self.front_window(pid) if pid else None
@@ -342,11 +433,21 @@ class Desktop:
         wid = (win or {}).get("window_id")
         switched = self._last_win is not None and wid != self._last_win
         self._last_win = wid
-        region = self._with_popups(win, pid) if (win and self.view == "window") else None
-        frame = self.screenshot(region)
+        self._front_pid = pid
+        self._scene = self._scene_of(pid) if self.eyes is not None else None
+        region, wins = self._region_and_ids(win, pid) if (win and self.view == "window") else (None, [])
+        frame = None
+        if region is not None and wins:
+            slow = self._patient               # loading pages: ignore spinners, want half a second of calm
+            frame = self._stream_frame(wins, region, *((0.5, 3.0, True) if slow else (0.1, 1.0, False)))
+            if frame is not None:
+                self._patient = switched = False           # already settled
+        behind = win is not None and bool(win.get("_not_front")) and self.view == "window"
+        if frame is None:
+            frame = self._behind_frame(win) if behind else self.screenshot(region)      # type: ignore[arg-type]
         moved = self._last_key is None or changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         patient, self._patient = self._patient, False
-        if switched or patient or (moved and self._shot is not None):
+        if not frame.live and (switched or patient or (moved and self._shot is not None)):
             # Something changed (page transition, window open animation, loading): wait until consecutive captures
             # agree. In-process capture costs ~20 ms, so this is cheap; with the slow fallback only on window switch.
             # After a submit / app launch, be patient (pages load for seconds) and require a longer quiet period.
@@ -361,7 +462,7 @@ class Desktop:
             t_end, quiet = time.time() + budget, 0
             while time.time() < t_end and quiet < need:
                 time.sleep(interval)
-                again = self.screenshot(region)
+                again = self._behind_frame(win) if behind else self.screenshot(region)   # type: ignore[arg-type]
                 quiet = quiet + 1 if changed_pixels(again.thumb, frame.thumb) < tol else 0
                 frame = again
         if fut is not None:
@@ -377,10 +478,17 @@ class Desktop:
         changed = self._last_key is None or geom != self._last_key[1] or \
             changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         self._last_key = (frame.thumb, geom)
+        if self._pressed is not None:
+            if not changed:
+                self._deaf.add(self._pressed)      # said "pressed" but nothing moved: use the mouse next time
+            self._pressed = None
         if win is not None and win.get("_not_front") and app in self.protect:
             note = (note + " " if note else "") + (f"（前台是用户自己正在用的「{app}」，它受保护、不会被截图或操作。"
                                                    f"截图是它后面最上层的窗口，属于「{win.get('app_name')}」；"
-                                                   "要操作某个应用请先用 open_app 切换过去。）")
+                                                   + ("你正在后台操作它：按钮、菜单、链接用编号点击即可，不会打扰用户；"
+                                                      "需要输入文字或按键时才用 open_app 切过去。）"
+                                                      if win.get("pid") in self._worked and self.eyes is not None else
+                                                      "要操作某个应用请先用 open_app 切换过去。）"))
         elif win is not None and win.get("_not_front"):
             note = (note + " " if note else "") + (f"（前台应用「{app}」当前没有可见窗口。截图是屏幕最上层的窗口，"
                                                    f"属于「{win.get('app_name')}」；点击它会切换到该应用。）")
@@ -390,6 +498,8 @@ class Desktop:
         obs = Observation(step=step, frame=frame, app=app, changed=changed,
                           window_title=(win or {}).get("title") or "", note=note)
         obs.system_prompt = self.system_prompt_window()
+        obs.pid = (win or {}).get("pid") or pid
+        obs.in_front = not (win or {}).get("_not_front")
         if raw:
             sw, sh = self.screen_px
             obs.elements = select_elements(raw, self.pt_to_px, sw, sh, win.get("pid") or pid)  # type: ignore[union-attr]
@@ -399,6 +509,9 @@ class Desktop:
         """AX elements of `win`. Sheets (save dialogs etc.) are separate CG windows but live inside their parent's
         AX tree, so cua-driver returns nothing for them; then read the parent and keep what lies on the sheet."""
         wpid = win.get("pid") or pid
+        if self.eyes is not None and self.eyes.can_press:
+            with contextlib.suppress(HelperError):
+                return self.eyes.elements(wpid, win["window_id"], win["bounds"])["elements"]
         st = self._window_state(wpid, win["window_id"])
         if st.get("elements") or not str(st.get("degraded_reason", "")).startswith("ax_window_unresolved"):
             return st.get("elements", [])
@@ -433,20 +546,30 @@ class Desktop:
         if submit:
             d = 0.4
             self._patient = True       # observe() will wait for the page/app to finish loading (<= 3 s)
-        if d:
+        if self.eyes is not None and self.eyes.watching and last is not None and last.kind not in ("wait", "open_app"):
+            self.eyes.wait_change(self._acted_at, max(d, 0.25))    # observe() then waits for the picture to be still
+        elif d:
             time.sleep(d)
 
     def zoom(self, obs: Observation, target: Target, caps: Capabilities, frac: float = 0.3) -> Frame | None:
         """Crop the last full screenshot around the model's point and upscale it (two-stage grounding)."""
         f = obs.frame
         png = os.path.join(self._tmp, "desk.png")
-        if f is None or (self._shot is None and not os.path.exists(png)):
+        if f is None or (not f.live and self._shot is None and not os.path.exists(png)):
             return None
         cx, cy, _ = self.resolve(target, obs, caps)
         size = max(240, round(min(f.capture_w, f.capture_h) * frac))
         size = min(size, f.capture_w, f.capture_h)
         x0 = min(max(cx - size // 2, f.offset_x), f.offset_x + f.capture_w - size)
         y0 = min(max(cy - size // 2, f.offset_y), f.offset_y + f.capture_h - size)
+        if f.live and self.eyes is not None:
+            mw, mh, _ = model_size(size, size, self.max_edge, 768)
+            try:
+                pic = self.eyes.grab(out=(mw, mh), crop=(x0 - f.offset_x, y0 - f.offset_y, size, size))
+            except HelperError:
+                return None
+            return Frame(jpeg=pic.jpeg, capture_w=size, capture_h=size, model_w=mw, model_h=mh, scale=self.scale,
+                         thumb=b"", offset_x=x0, offset_y=y0, region="zoom")
         if self._shot is not None:
             mw, mh, _ = model_size(size, size, self.max_edge, 768)
             return Frame(jpeg=self._shot.jpeg(x0, y0, size, size, mw, mh), capture_w=size, capture_h=size,
@@ -476,8 +599,10 @@ class Desktop:
             except DriverError:
                 pass
         for _ in range(20):          # wait until it is really in front
-            _, front = front_app()
+            pid, front = front_app()
             if front and (front.lower() == name.lower() or name.lower() in front.lower()):
+                if pid:
+                    self._worked.add(pid)
                 return {"ok": True, "front": front}
             time.sleep(0.15)
         return {"ok": True, "front": front_app()[1], "note": "应用已启动，但前台应用名与请求不同"}
@@ -536,7 +661,40 @@ class Desktop:
                                              "请先用 open_app 切到要操作的应用。"}
         return None
 
+    def _press(self, a: Action, obs: Observation) -> dict[str, Any] | None:
+        """Press a control through the accessibility API. None: not possible here, use the mouse."""
+        el = obs.element(a.target.element) if a.target is not None and a.target.is_element else None  # type: ignore[arg-type]
+        if (el is None or self.eyes is None or not self.eyes.can_press or self.dry_run or el.role not in PRESS_ROLES
+                or not (el.token or "").startswith("e") or not el.enabled):
+            return None
+        if not obs.in_front and el.pid not in self._worked:
+            return None            # a window the user has not asked us to work in: never press it unseen
+        key = (el.pid, el.role, el.label, tuple(round(v) for v in el.frame))
+        if key in self._deaf:
+            return None
+        desc = f'#{el.idx} {el.role[2:]} "{el.label}"'
+        try:
+            r = self.eyes.press(el.token or "")
+        except HelperError as e:
+            return {"ok": False, "target": desc, "error": f"按下后没有得到确认（{e}），请看新截图确认结果"}
+        if r == "gone":
+            return {"ok": False, "target": desc, "error": "这个控件已经不在了（画面刚变过），请看新截图"}
+        if r == "unsupported":
+            self._deaf.add(key)
+            return None
+        self._pressed = key
+        return {"ok": True, "target": desc, "via": "press"}
+
     def act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
+        self._acted_at = time.monotonic()
+        r = self._press(a, obs) if a.kind == "click" else None
+        if r is None:
+            r = self._act(a, obs, caps)
+        if r.get("ok") and obs.in_front and obs.pid and a.kind not in ("done", "fail", "wait", "open_app"):
+            self._worked.add(obs.pid)
+        return r
+
+    def _act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
         if a.kind not in ("done", "fail", "wait") and (blocked := self._blocked(a, obs, caps)) is not None:
             return blocked
         desk = {"kind": "desktop", "display_id": "primary"}

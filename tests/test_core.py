@@ -793,3 +793,190 @@ def test_protected_app_is_never_observed_or_clicked(monkeypatch):
     assert d._blocked(Action("click", target=Target(x=850, y=300)), obs, caps) is None   # calculator part
     assert d._blocked(Action("type", text="hi"), obs, caps)          # keys would go to the user's chat
     assert d._blocked(Action("open_app", text="Claude"), obs, caps)
+
+
+# ------------------------------------------------------------------ resident helper (video stream, background press)
+FAKE_HELPER = r"""
+import json, struct, sys, time
+out = sys.stdout.buffer
+def msg(k, d): out.write(k + struct.pack("<I", len(d)) + d); out.flush()
+def js(**d): msg(b"J", json.dumps(d).encode())
+def now(): return time.monotonic_ns()
+gen = seq = 0
+js(id=0, hello=1, ax=True, screen=True)
+for line in sys.stdin:
+    m = json.loads(line); op = m["op"]
+    if op == "watch":
+        gen += 1; seq += 1
+        js(id=m["id"], ok=True, gen=gen, w=200, h=100)
+        msg(b"T", struct.pack("<IIQI", gen, seq, now(), 16000) + bytes(16000))
+    elif op == "grab":
+        msg(b"I", struct.pack("<IIIQI", m["id"], gen, seq, now(), 0) + bytes(16000) + b"JPEG")
+    elif op == "press":
+        js(id=m["id"], result={"e1:0": "done", "e1:1": "unsupported", "e1:2": "gone"}[m["token"]])
+    elif op == "tick":                      # test hook: a frame with the given amount of change
+        seq += 1; msg(b"T", struct.pack("<IIQI", gen, seq, now(), m["delta"]) + bytes(16000)); js(id=m["id"])
+    elif op == "die":
+        sys.exit(0)
+"""
+
+
+@pytest.fixture
+def eyes():
+    import sys
+
+    from skydive_lite.helper import Eyes
+    e = Eyes([sys.executable, "-c", FAKE_HELPER])
+    yield e
+    e.close()
+
+
+def test_helper_stream_and_change_tracking(eyes):
+    assert eyes.can_see and eyes.can_press
+    assert eyes.watch([5], (0, 0, 200, 100)) == (200, 100)
+    eyes.first_frame(1.0)
+    pic = eyes.grab(out=(200, 100))
+    assert pic.jpeg == b"JPEG" and len(pic.thumb) == 16000 and pic.gen == 1
+    gen = eyes.gen
+    eyes.watch([5], (0, 0, 200, 100))
+    assert eyes.gen == gen                       # same window and place: the stream is not restarted
+    time.sleep(0.03)
+    ev, t = eyes.events, time.monotonic()
+    eyes.call("tick", delta=0)
+    assert eyes.events == ev and not eyes.wait_change(t, 0.02)     # a blinking caret is not a change
+    eyes.call("tick", delta=5)
+    assert eyes.events == ev + 1 and eyes.wait_change(t, 0.02)
+    assert eyes.wait_quiet(0.03, 1.0) and eyes.wait_quiet(0.5, 0.01, big_only=True) is False   # start counts as big
+
+
+def test_helper_death_is_reported_not_hung(eyes):
+    from skydive_lite.helper import HelperError
+    with pytest.raises(HelperError):
+        eyes.call("die", timeout=2)
+    assert not eyes.alive
+
+
+def _press_desk(eyes, monkeypatch):
+    from skydive_lite import desktop as dk
+    monkeypatch.setattr(dk.native, "available", lambda: True)
+    clicks = []
+    monkeypatch.setattr(dk.native, "click", lambda *a, **k: clicks.append(a))
+    monkeypatch.setattr(dk.native, "windows_front_to_back", list)
+    d = dk.Desktop(dk.CuaDriver(), eyes=eyes)
+    obs = Observation(step=0, frame=None, pid=20, elements=[
+        Element(1, "AXButton", "OK", None, (0, 0, 10, 10), "e1:0", 20),
+        Element(2, "AXButton", "Odd", None, (0, 20, 10, 10), "e1:1", 20),
+        Element(3, "AXButton", "Old", None, (0, 40, 10, 10), "e1:2", 20),
+        Element(4, "AXTextField", "Name", None, (0, 60, 10, 10), "e1:0", 20)])
+    return d, obs, clicks
+
+
+def test_click_on_a_button_is_pressed_in_background(eyes, monkeypatch):
+    from skydive_lite.types import Target
+    d, obs, clicks = _press_desk(eyes, monkeypatch)
+    caps = Capabilities()
+
+    def click(n):
+        return d.act(Action("click", target=Target(element=n)), obs, caps)
+    assert click(1)["via"] == "press" and not clicks          # the mouse stays where it is
+    assert click(2)["via"] == "native" and len(clicks) == 1   # no press support: real click
+    r = click(3)
+    assert not r["ok"] and len(clicks) == 1                   # control disappeared: never click blindly at its old place
+    assert click(4)["via"] == "native" and len(clicks) == 2   # text fields need real focus
+    d._deaf.add((20, "AXButton", "OK", (0, 0, 10, 10)))
+    assert click(1)["via"] == "native"                        # pressed before without effect: use the mouse
+
+
+def test_hidden_window_is_only_pressed_when_already_working_in_it(eyes, monkeypatch):
+    from skydive_lite.types import Target
+    d, obs, clicks = _press_desk(eyes, monkeypatch)
+    obs.in_front = False                                      # the user is in their chat, this window lies behind
+    a = Action("click", target=Target(element=1))
+    assert d._press(a, obs) is None
+    d._worked.add(20)
+    assert d._press(a, obs)["via"] == "press" and not clicks
+
+
+def test_working_app_is_preferred_when_user_returns_to_chat(monkeypatch):
+    from skydive_lite import desktop as dk
+    wins = [{"window_id": i, "pid": p, "app_name": n, "layer": 0, "bounds": _b(0, 0, 900, 700)}
+            for i, p, n in ((1, 10, "Claude"), (2, 30, "Google Chrome"), (3, 20, "Calculator"))]
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: wins)
+    d = dk.Desktop.__new__(dk.Desktop)
+    assert d.front_window(10)["app_name"] == "Google Chrome"
+    d._worked = {20}
+    w = d.front_window(10)
+    assert w["app_name"] == "Calculator" and w["_not_front"]
+
+
+def test_no_compiler_falls_back(monkeypatch, tmp_path):
+    from skydive_lite import helper
+    monkeypatch.setattr(helper, "BIN_DIR", str(tmp_path))
+    monkeypatch.setattr(helper.shutil, "which", lambda name: None)
+    assert not helper.compiled()
+    assert helper.Eyes.launch() is None and "xcode-select" in helper.Eyes.why
+
+
+def test_watcher_follows_stream_events_and_respects_stop_sharing(eyes):
+    from skydive_lite.live import ScreenWatcher
+
+    class Env:
+        def __init__(self):
+            self.eyes, self.looks = eyes, 0
+
+        def observe(self, step):
+            self.looks += 1
+            eyes.watch([5], (0, 0, 200, 100))
+            return Observation(step=step, frame=None)
+
+        def scene_changed(self):
+            return False
+
+    env = Env()
+    w = ScreenWatcher(env)
+    w.start()
+    w.resume()
+    time.sleep(0.3)
+    n = env.looks
+    time.sleep(0.3)
+    assert 1 <= n <= 3 and env.looks == n                # still picture: no repeated work
+    eyes.call("tick", delta=50)
+    time.sleep(0.2)
+    assert env.looks == n + 1                            # the picture changed: looked again
+    assert w.pause() is not None
+    eyes.can_see, eyes.user_stopped = False, True        # the user clicked "Stop Sharing"
+    w.latest = None
+    w.resume()
+    time.sleep(0.2)
+    assert env.looks == n + 1
+    w.stop()
+
+
+def test_window_behind_the_users_chat_is_captured_alone(monkeypatch):
+    from skydive_lite import desktop as dk
+    win = {"window_id": 2, "pid": 20, "app_name": "Calculator", "title": "", "layer": 0, "alpha": 1.0,
+           "bounds": _b(100, 100, 230, 400)}
+    chat = {"window_id": 1, "pid": 10, "app_name": "Claude", "title": "", "layer": 0, "alpha": 1.0, "bounds": _b(0, 0, 900, 700)}
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: [chat, win])
+    monkeypatch.setattr(dk, "front_app", lambda: (10, "Claude"))
+    monkeypatch.setattr(dk.native, "display_points", lambda: (1920.0, 1080.0))
+    d = dk.Desktop(dk.CuaDriver(), with_elements=False)
+    d.screenshot = lambda *a: pytest.fail("a crop of the screen would contain the user's chat")
+
+    class Shot:
+        w, h = 460, 800
+
+        def jpeg(self, *a):
+            return b"J"
+
+        def gray(self, *a):
+            return bytes(16000)
+
+        def close(self):
+            pass
+    monkeypatch.setattr(dk.native, "capture_window", lambda wid, *r: Shot() if wid == 2 else None)
+    f = d.observe(0).frame
+    assert (f.jpeg, f.offset_x, f.offset_y, f.capture_w) == (b"J", 200, 200, 460)      # Retina: 2 px per point
+    monkeypatch.setattr(dk.native, "capture_window", lambda *a: None)
+    with pytest.raises(dk.DriverError):
+        d.observe(1)

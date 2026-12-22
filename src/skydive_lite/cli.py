@@ -96,6 +96,19 @@ def cmd_providers(_: argparse.Namespace) -> None:
     print("\n✓ = 已找到对应的 Key（或本地服务无需 Key）。模型名用 --model 指定。")
 
 
+def launch_eyes(a: argparse.Namespace) -> Any:
+    """Start the resident Swift helper unless disabled; None means the slower screenshot path is used."""
+    from .helper import SOURCE, Eyes, compiled
+    if getattr(a, "no_helper", False) or getattr(a, "no_native", False) or getattr(a, "no_elements", False):
+        return None
+    if not compiled():
+        print(f"== 首次使用，编译常驻小程序（约 20 秒，只需一次）：{SOURCE}")
+    eyes = Eyes.launch()
+    if eyes is None:
+        print(f"!! 视频流和后台点击不可用（{Eyes.why}），改用逐张截图和鼠标点击。")
+    return eyes
+
+
 def cmd_check(a: argparse.Namespace) -> None:
     from .desktop import CuaDriver, Desktop, front_app, screen_locked
     d = CuaDriver(permission_mode=a.permission_mode)
@@ -104,7 +117,11 @@ def cmd_check(a: argparse.Namespace) -> None:
     from . import native
     print("daemon: ok  屏幕锁定:", "是" if screen_locked() else "否",
           " 原生输入:", "可用" if native.available() else "不可用（终端缺少辅助功能权限，将退回 cua-driver）")
-    desk = Desktop(d)
+    eyes = launch_eyes(a)
+    if eyes is not None:
+        print("常驻小程序: ok  窗口视频流:", "可用" if eyes.can_see else "不可用（缺少屏幕录制权限）",
+              " 后台点击:", "可用" if eyes.can_press else "不可用（缺少辅助功能权限）")
+    desk = Desktop(d, eyes=eyes)
     try:
         obs = desk.observe(0)
         f = obs.frame
@@ -136,7 +153,7 @@ def cmd_run(a: argparse.Namespace) -> None:
     d.start()
     from . import native
     desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, with_elements=not a.no_elements,
-                   dry_run=a.dry_run, view=a.view, use_native=not a.no_native)
+                   dry_run=a.dry_run, view=a.view, use_native=not a.no_native, eyes=launch_eyes(a))
     if not a.no_native and not native.available():
         print("!! 当前终端没有“辅助功能”权限，无法直接发送鼠标键盘事件，退回 cua-driver（每次点击约 1.5 秒）。")
     if a.view == "screen":
@@ -172,7 +189,7 @@ def cmd_live(a: argparse.Namespace) -> None:
         raise SystemExit("屏幕已锁定，解锁后再运行。")
     d = CuaDriver(permission_mode=a.permission_mode)
     d.start()
-    desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, use_native=True)
+    desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, use_native=True, eyes=launch_eyes(a))
     if not native.available():
         print("!! 当前终端没有“辅助功能”权限，退回 cua-driver（慢）。")
     inbox, speaker = Inbox(), Speaker(enabled=not a.no_speak)
@@ -257,6 +274,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--refine", choices=["auto", "on", "off"], default="auto",
                    help="坐标点击前放大局部再定位一次：auto=仅整屏模式")
     p.add_argument("--no-native", action="store_true", help="不直接发系统输入事件，全部走 cua-driver（慢）")
+    p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true", help="关闭系统弹窗/验证码/支付页面的自动停止（不建议）")
     p.set_defaults(fn=cmd_run)
 
@@ -270,6 +288,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-speak", action="store_true", help="不用语音播报结果")
     p.add_argument("--no-fast", action="store_true", help="关闭本地快速通道（所有指令都交给模型）")
     p.add_argument("--no-watch", action="store_true", help="关闭空闲时的后台画面采样")
+    p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true")
     p.add_argument("--steps", type=int, default=20)
     p.add_argument("--max-edge", type=int, default=1280)
@@ -286,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=cmd_probe)
 
     p = sub.add_parser("check", help="检查本机环境（不调用模型）")
+    p.add_argument("--no-helper", action="store_true", help="不用常驻小程序")
     p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
     p.set_defaults(fn=cmd_check)
 
