@@ -144,6 +144,8 @@ def select_elements(raw: list[dict[str, Any]], scale: float, screen_w: int, scre
             value = "••••" if value else None
         if role in ("AXStaticText", "AXImage", "AXCell", "AXRow") and not (label or value):
             continue
+        if role == "AXStaticText" and all("\ue000" <= c <= "\uf8ff" for c in label + (value or "")):
+            continue                 # icon-font glyphs
         x, y, w, h = (float(f["x"]) * scale, float(f["y"]) * scale, float(f["w"]) * scale, float(f["h"]) * scale)
         if w < 4 or h < 4 or x + w <= 0 or y + h <= 0 or x >= screen_w or y >= screen_h:
             continue
@@ -419,11 +421,12 @@ class Desktop:
             self._restarts += 1
             self.eyes = Eyes.launch() or self.eyes
 
-    def observe(self, step: int, _retry: bool = True) -> Observation:
+    def observe(self, step: int, _retry: bool = True, only: dict[str, Any] | None = None) -> Observation:
+        """Look at the front window (or at the window `only`, wherever it lies)."""
         self._revive()
         pid, app = front_app()
         try:
-            win = self.front_window(pid) if pid else None
+            win = {**only, "_not_front": True} if only else self.front_window(pid) if pid else None
         except DriverError:
             win = None
         raw: list[dict[str, Any]] = []
@@ -473,7 +476,7 @@ class Desktop:
         live = {w.get("window_id") for w in native.windows_front_to_back()} if _retry and wid is not None else set()
         if live and wid not in live:
             time.sleep(0.25)        # the window closed while we were capturing it: look again
-            return self.observe(step, _retry=False)
+            return self.observe(step, _retry=False, only=only)
         geom = (frame.offset_x, frame.offset_y, frame.capture_w, frame.capture_h)
         changed = self._last_key is None or geom != self._last_key[1] or \
             changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
@@ -499,6 +502,7 @@ class Desktop:
                           window_title=(win or {}).get("title") or "", note=note)
         obs.system_prompt = self.system_prompt_window()
         obs.pid = (win or {}).get("pid") or pid
+        obs.shown_app = (win or {}).get("app_name") or app
         obs.in_front = not (win or {}).get("_not_front")
         if raw:
             sw, sh = self.screen_px

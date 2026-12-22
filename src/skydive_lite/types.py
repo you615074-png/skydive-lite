@@ -108,6 +108,7 @@ class Observation:
     changed: bool = True
     note: str = ""
     pid: int | None = None       # process that owns the window in the frame
+    shown_app: str = ""          # app that owns that window (differs from `app` when it lies behind)
     in_front: bool = True        # False: the window lies behind the app the user is in
     system_prompt: str = ""      # process name of an on-screen macOS permission/auth prompt, if any
 

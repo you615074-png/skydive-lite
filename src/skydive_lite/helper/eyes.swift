@@ -207,7 +207,6 @@ func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, b
     let t0 = Date()
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 1.0)
-    let waking = awakened.insert(pid).inserted && wake(app, pid)
     var root: AXUIElement?
     for w in one(app, "AXWindows") as? [AXUIElement] ?? [] {
         if windowID(w) == window { root = w; break }
@@ -216,6 +215,7 @@ func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, b
         if root != nil { break }
     }
     guard let root else { return reply(id, ["ok": false, "error": "no accessibility window"]) }
+    let waking = awakened.insert(pid).inserted && wake(app, pid)
     var els: [AXUIElement] = [], out: [[String: Any]] = [], visited = 0, cut = false, page = false
     var t1 = t0
     func fin(_ x: CGFloat) -> CGFloat { x.isFinite ? x : 0 }
