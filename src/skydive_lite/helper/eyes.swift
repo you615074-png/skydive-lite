@@ -215,7 +215,7 @@ func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, b
         if root != nil { break }
     }
     guard let root else { return reply(id, ["ok": false, "error": "no accessibility window"]) }
-    let waking = awakened.insert(pid).inserted && wake(app, pid)
+    let first = awakened.insert(pid).inserted, waking = first && wake(app, pid)
     var els: [AXUIElement] = [], out: [[String: Any]] = [], visited = 0, cut = false, page = false
     var t1 = t0
     func fin(_ x: CGFloat) -> CGFloat { x.isFinite ? x : 0 }
@@ -245,8 +245,10 @@ func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, b
     }
     listGen += 1
     walk(root, 0, clip)
+    // First contact: web content (Chromium, Electron, WebKit) builds its tree only now and delivers it in pieces.
+    // Wait until two reads agree; a thin tree gets a little longer, an expected page (waking) up to 2 s.
     var before = -1
-    while waking, !page || out.count != before, Date().timeIntervalSince(t0) < 2.0 {     // the page tree arrives in pieces
+    while first, out.count != before || (waking ? !page : out.count < 20 && Date().timeIntervalSince(t0) < 0.6), Date().timeIntervalSince(t0) < 2.0 {
         before = out.count
         usleep(150_000); els = []; out = []; visited = 0; cut = false; t1 = Date()
         walk(root, 0, clip)

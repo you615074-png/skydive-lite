@@ -1,9 +1,10 @@
 """Live session: keep listening, act on each instruction, accept interjections mid-task.
 
     voice (mic or audio file) --VAD--> whisper.cpp (local) --+
-    typed lines (stdin) --------------------------------------+--> Inbox --> fast path (no model) or Agent.run()
-    scripted lines (tests) -----------------------------------+                 ^ interjections abort the current
-                                                                               | model reply and re-plan
+    typed lines (stdin) --------------------------------------+--> Inbox --> rules (intent.py), else the on-device
+    scripted lines (tests) -----------------------------------+    0.8B model (local.py), else Agent.run() with the
+                                                                   cloud model; interjections abort its current
+                                                                   reply and re-plan
     Speaker: short spoken replies through macOS `say`.
 
 This is "near-real-time" on top of a turn-based OpenAI-compatible model: the screen is sampled in-process whenever it
@@ -32,6 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .guard import detect_blocker
 from .intent import is_exit, is_stop, quick_action
 
 # No initial prompt: in tests a vocabulary prompt fixed one long sentence but made whisper drop or rewrite short
@@ -335,9 +337,10 @@ class ScreenWatcher(threading.Thread):
     desktop driver is not used from two threads at once.
     """
 
-    def __init__(self, env: Any, interval: float = 0.5, max_age: float = 1.2):
+    def __init__(self, env: Any, interval: float = 0.5, max_age: float = 1.2, on_look: Callable[[Any], None] | None = None):
         super().__init__(daemon=True)
         self.env, self.interval, self.max_age = env, interval, max_age
+        self.on_look = on_look          # told about every new observation (feeds the on-device model)
         self.lock = threading.Lock()
         self.active = threading.Event()
         self.stopped = threading.Event()
@@ -368,6 +371,8 @@ class ScreenWatcher(threading.Thread):
                 if obs is not None:
                     self.latest, self.latest_at, self.latest_event = obs, time.time(), seen
                     self.samples += 1
+                    if self.on_look is not None:
+                        self.on_look(obs)
             if eyes is None or not eyes.watching or obs is None:
                 self.stopped.wait(self.interval)
 
@@ -430,7 +435,7 @@ class TimedEnv:
 class TurnRecord:
     text: str
     source: str
-    path: str                 # fast | model | stop | exit
+    path: str                 # fast (rules) | local (on-device model) | model (cloud) | stop | exit
     status: str
     seconds_to_first_action: float | None
     seconds_total: float
@@ -440,14 +445,16 @@ class TurnRecord:
 class LiveSession:
     def __init__(self, brain: Any, desk: Any, caps: Any, make_cfg: Callable[[str], Any], inbox: Inbox,
                  speaker: Speaker, fast_path: bool = True, log: Callable[[str], None] = print,
-                 sources: list[Any] | None = None, idle_exit_s: float | None = None, watch: bool = True):
+                 sources: list[Any] | None = None, idle_exit_s: float | None = None, watch: bool = True,
+                 local: Any = None):
         self.brain, self.caps, self.make_cfg, self.inbox, self.speaker = brain, caps, make_cfg, inbox, speaker
         self.env = TimedEnv(desk)
         self.fast_path, self.log = fast_path, log
         self.sources = sources or []
         self.idle_exit_s = idle_exit_s
         self.records: list[TurnRecord] = []
-        self.watcher = ScreenWatcher(desk) if watch else None
+        self.local = local                   # local.LocalModel, or None
+        self.watcher = ScreenWatcher(desk, on_look=self._show_local) if watch else None
         self.memory: list[str] = []          # short summaries of finished tasks, carried into the next task
         self.reused = 0                      # commands served from the watcher's pre-captured observation
 
@@ -494,16 +501,18 @@ class LiveSession:
                 self.speaker.say("我看不到要操作的窗口。")
                 self.records.append(TurnRecord(text, u.source, "model", "error", None, time.time() - t0, str(e)))
                 continue
-            acts = quick_action(text, obs) if self.fast_path else None
+            acts, path = (quick_action(text, obs), "fast") if self.fast_path else (None, "fast")
+            if not acts:
+                acts, path = self._ask_local(text, obs), "local"
             if acts:
                 self.reused += cached is not None
                 ok = True
                 for a in acts:
                     r = self.env.act(a, obs, self.caps)
                     ok = ok and bool(r.get("ok"))
-                    self.log(f"⚡ {a.describe()} → {'成功' if r.get('ok') else '失败：' + str(r.get('error'))}"
+                    self.log(f"{'⚡' if path == 'fast' else '◎'} {a.describe()} → {'成功' if r.get('ok') else '失败：' + str(r.get('error'))}"
                              f"（{r.get('target', '')}）")
-                rec = TurnRecord(text, u.source, "fast", "done" if ok else "fail",
+                rec = TurnRecord(text, u.source, path, "done" if ok else "fail",
                                  _since(self.env.first_action_at, t0), time.time() - t0)
                 if not ok:              # the fast path could not do it: let the model try
                     acts, cached = None, None
@@ -539,6 +548,23 @@ class LiveSession:
             idle_since = time.time()
         return self.records
 
+    def _show_local(self, obs: Any) -> None:
+        if self.local is not None:
+            self.local.names.own(obs.pid)       # read the app's translation tables before they are needed
+            self.local.offer(obs.frame)
+
+    def _ask_local(self, text: str, obs: Any) -> list[Any] | None:
+        """Let the on-device model decide, when it is sure. None: the cloud model takes over."""
+        if self.local is None or detect_blocker(obs):
+            return None
+        d = self.local.decide(text, obs)
+        a = d.action()
+        if a is None:
+            self.log(f"◎ 交给云端模型（{d.why}，{d.ms:.0f} ms）")
+            return None
+        how = {"name": "按名字", "position": "按位置", "look": "看图"}.get(d.how, d.how)
+        self.log(f"◎ 本地判断：{d.element.label or d.element.value}（{how}，{d.ms:.0f} ms）")
+        return [a]
 
     def _quick(self, text: str, obs: Any) -> str | None:
         """Run a simple interjected command right away (mid-task). Returns what was done, or None."""

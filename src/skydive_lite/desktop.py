@@ -29,8 +29,8 @@ ACTIONABLE_ROLES = {
 # Apps the agent never looks at or operates: the ones the user drives the agent from (their chat, terminal,
 # editor). In a live session the user often switches back to these while the agent works; acting on "whatever
 # is in front" would then click into the user's own conversation.
-PROTECTED_APPS = {"Claude", "Terminal", "iTerm2", "Code", "Visual Studio Code", "Cursor", "Ghostty", "Warp", "WezTerm",
-                  "kitty", "Alacritty", "Codex", "ChatGPT"}
+PROTECTED_APPS = {"Claude", "Terminal", "终端", "iTerm2", "Code", "Visual Studio Code", "Cursor", "Ghostty", "Warp",
+                  "WezTerm", "kitty", "Alacritty", "Codex", "ChatGPT"}
 SKIP_APPS = {"Cua Driver", "CuaDriver", "Window Server", "Dock", "CursorUIViewService", "universalAccessAuthWarn",
              "Control Center", "Notification Center", "SystemUIServer", "Spotlight", "TextInputMenuAgent"}
 # Processes that draw macOS permission / authentication prompts. The agent must never answer these.

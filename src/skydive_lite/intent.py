@@ -24,12 +24,15 @@ KEY_NAMES = {
 }
 # common Chinese names for English UI labels (used only for exact matches)
 LABEL_SYNONYMS = {
-    "等号": ["equals", "="], "等于": ["equals", "="], "加号": ["add", "+"], "加": ["add", "+"],
-    "减号": ["subtract", "−", "-"], "减": ["subtract", "−", "-"], "乘号": ["multiply", "×"], "乘": ["multiply", "×"],
-    "除号": ["divide", "÷"], "除": ["divide", "÷"], "清除": ["clear", "all clear", "ac"], "清空": ["all clear", "clear"],
+    "等号": ["equals", "=", "等于"], "等于": ["equals", "="], "加号": ["add", "+", "加"], "加": ["add", "+"],
+    "减号": ["subtract", "−", "-", "减"], "减": ["subtract", "−", "-"], "乘号": ["multiply", "×", "乘"],
+    "乘": ["multiply", "×"],
+    "除号": ["divide", "÷", "除"], "除": ["divide", "÷"], "清除": ["clear", "all clear", "ac", "全部清除"],
+    "清空": ["all clear", "clear", "全部清除", "清除"],
     "取消": ["cancel"], "确定": ["ok", "done"], "好": ["ok"], "保存": ["save"], "删除": ["delete"], "关闭": ["close"],
     "打开": ["open"], "下一步": ["next", "continue"], "继续": ["continue"], "返回": ["back"], "搜索": ["search"],
-    "新建文稿": ["new document"], "不保存": ["don't save", "delete"], "百分号": ["percent", "%"], "小数点": ["point", "."],
+    "新建文稿": ["new document"], "不保存": ["don't save", "delete"], "百分号": ["percent", "%", "百分比"],
+    "小数点": ["point", ".", "点"],
 }
 STOP_WORDS = {"停", "停止", "停下", "别动", "暂停", "stop", "取消任务", "算了"}
 EXIT_WORDS = {"退出", "结束会话", "再见", "exit", "quit"}

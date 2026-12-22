@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import json
 import re
 import time
@@ -980,3 +981,234 @@ def test_window_behind_the_users_chat_is_captured_alone(monkeypatch):
     monkeypatch.setattr(dk.native, "capture_window", lambda *a: None)
     with pytest.raises(dk.DriverError):
         d.observe(1)
+
+
+# ---------------------------------------------------------------- on-device model (local.py)
+def _screen(*specs, app="Demo"):
+    """Observation from (role, label, frame) triples."""
+    from skydive_lite.types import Element, Frame, Observation
+    els = [Element(i + 1, r, lab, None, fr) for i, (r, lab, fr) in enumerate(specs)]
+    return Observation(step=0, app=app, elements=els, frame=Frame(
+        jpeg=b"\xff\xd8pic", capture_w=1000, capture_h=1000, model_w=1000, model_h=1000))
+
+
+KEYPAD = [("AXButton", str(n), (100 * ((n - 1) % 3), 100 * ((n - 1) // 3), 90, 90)) for n in range(1, 10)]
+
+
+class _FakeServer:
+    """Answers like llama-server: a point for "Locate", yes/no log-odds for the two checks."""
+    up, port = True, 1
+
+    def __init__(self, point=(0, 0), text=5.0, picture=5.0):
+        self.point, self.text, self.picture, self.asked = point, text, picture, []
+
+    def start(self):
+        return True
+
+    def stop(self):
+        self.up = False
+
+    def chat(self, slot, messages, **params):
+        q = messages[-1]["content"]
+        self.asked.append(q)
+        if q.startswith("Locate"):
+            return {"message": {"content": f'{{"x": {self.point[0]}, "y": {self.point[1]}'}}
+        s = self.picture if q.startswith("The user says") else self.text
+        return {"logprobs": {"content": [{"top_logprobs": [{"token": "Yes", "logprob": s}, {"token": "no", "logprob": 0.0}]}]}}
+
+
+def _local(monkeypatch, **kw):
+    from skydive_lite import local
+    from skydive_lite.names import Names
+    srv = _FakeServer(**kw)
+    monkeypatch.setattr(local._Slot, "chat", lambda self, messages, **p: srv.chat(self.slot, messages, **p))
+    return local.LocalModel(srv, names=Names(cache_dir="/nonexistent", sources=())), srv
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("那个 9 帮我按一下", True), ("回复全部", True), ("Open the Sound category", True), ("切换计算器模式", True),
+    ("算 12 乘 3", False), ("把结果除以 4", False), ("这首歌叫什么", False), ("打开设置，然后点蓝牙", False), ("不要点那个", False),
+    ("Summarize this email", False), ("", False)])
+def test_local_only_takes_single_clicks(text, expected):
+    from skydive_lite.local import one_click
+    assert one_click(text) is expected
+
+
+def test_local_finds_names_and_positions_without_the_model(monkeypatch):
+    o = _screen(*KEYPAD, ("AXButton", "盲文", (0, 400, 90, 40)), ("AXStaticText", "盲文", (500, 0, 90, 20)))
+    lm, srv = _local(monkeypatch)
+    for text, want in (("切到盲文那一页", "盲文"), ("5 右边的数字", "6"), ("5 下面那个", "8"), ("7 右边的数字", "8"), ("按九", "9")):
+        d = lm.decide(text, o)
+        assert (d.element and d.element.label) == want, text
+        assert d.how in ("name", "position")
+    assert srv.asked == []
+    d = lm.decide("5 右边的数字", o)
+    assert d.action().target.element == 6
+    assert lm.decide("最下面那个", o).element is None      # counting and superlatives go to the cloud
+    lm.close()
+
+
+def test_local_needs_both_checks_to_say_yes(monkeypatch):
+    o = _screen(("AXButton", "计时器", (400, 0, 100, 50)), ("AXButton", "秒表", (0, 0, 100, 50)))
+    for text, picture, acts in ((2.0, 4.0, True), (0.2, 4.0, False), (2.0, 1.9, False), (-3.0, -3.0, False)):
+        lm, _ = _local(monkeypatch, point=(450, 25), text=text, picture=picture)
+        d = lm.decide("我要用倒计时", o)
+        assert (d.element is not None) is acts and d.looked == "计时器"
+        assert (d.how, d.why) == (("look", "") if acts else ("", "没把握"))
+        lm.close()
+
+
+def test_local_never_presses_risky_or_ambiguous_controls(monkeypatch):
+    o = _screen(("AXButton", "删除", (0, 0, 90, 90)), ("AXButton", "详情", (200, 0, 90, 90)), ("AXButton", "详情", (200, 200, 90, 90)))
+    lm, srv = _local(monkeypatch, point=(45, 45))
+    assert lm.decide("垃圾桶图标", o).element is None        # sure, but the control is called "删除"
+    assert lm.decide("删除第一个订单", o).element is None
+    assert "同名" in lm.decide("打开详情", o).why
+    srv.up = False
+    assert "没准备好" in lm.decide("蓝色的按钮", o).why       # model still loading: cloud
+    lm.close()
+
+
+def test_local_takes_a_picture_in_only_once(monkeypatch):
+    lm, srv = _local(monkeypatch, point=(45, 45))
+    o = _screen(*KEYPAD)
+    lm.offer(o.frame)
+    deadline = time.time() + 2
+    while not lm.fed and time.time() < deadline:
+        time.sleep(0.01)
+    lm.decide("左上角的按键", o)
+    lm.decide("那个按键", o)
+    assert lm.fed == 1 and srv.asked.count("Locate") == 1
+    lm.close()
+
+
+def test_local_download_rejects_wrong_files(tmp_path, monkeypatch):
+    from skydive_lite import local
+    monkeypatch.setattr(local, "MODEL_DIR", str(tmp_path / "m"))
+    monkeypatch.setattr(local, "FILES", {"w.gguf": (3, "0" * 64)})
+    (tmp_path / "w.gguf").write_bytes(b"abc")
+    with pytest.raises(RuntimeError, match="校验不通过"):
+        local.download((tmp_path / "w.gguf").parent.as_uri() + "/", log=lambda s: None)
+    assert local.missing_files() == ["w.gguf"] and not (tmp_path / "m" / "w.gguf.part").exists()
+    monkeypatch.setattr(local, "FILES", {"w.gguf": (3, hashlib.sha256(b"abc").hexdigest())})
+    local.download(tmp_path.as_uri() + "/", log=lambda s: None)
+    assert local.missing_files() == []
+
+
+def test_live_session_asks_local_model_before_the_cloud(tmp_path):
+    from skydive_lite.live import Inbox, LiveSession, Speaker, Utterance
+    from skydive_lite.local import Decision
+    from skydive_lite.names import Names
+
+    class Local:
+        names = Names(cache_dir="/nonexistent", sources=())
+
+        def __init__(self):
+            self.asked, self.pictures = [], 0
+
+        def offer(self, frame):
+            self.pictures += 1
+
+        def decide(self, text, obs):
+            self.asked.append(text)
+            return Decision(obs.elements[0], how="look") if text == "右下角那个" else Decision(None, "没把握")
+
+    class Env(FakeEnv):
+        note = ""
+
+        def observe(self, step):
+            o = super().observe(step)
+            o.elements, o.window_title = [Element(7, "AXButton", "Equals", None, (0, 0, 10, 10))], self.note
+            return o
+
+    env, local, inbox = Env(), Local(), Inbox()
+    brain = ScriptBrain([ChatResult("", [_tc("done", {"summary": "好了"}, 1)], Usage(), 0, raw_message={"content": None})])
+    sess = LiveSession(brain, env, Capabilities(vision=True, tools=True),
+                       lambda t: RunConfig(task=t, use_tools=True, stream=False, trace_dir=str(tmp_path)),
+                       inbox, Speaker(enabled=False), log=lambda s: None, watch=False, local=local)
+    for t in ("点等号", "右下角那个", "那个奇怪的东西", "退出"):
+        inbox.put(Utterance(t, "script", time.time()))
+    recs = sess._loop()
+    assert [r.path for r in recs] == ["fast", "local", "model", "exit"]
+    assert local.asked == ["右下角那个", "那个奇怪的东西"] and env.acted.count("click #7") == 2
+    obs = env.observe(0)
+    sess._show_local(obs)
+    assert local.pictures == 1
+    obs.window_title = "百度安全验证"          # captcha page: the on-device model must not act either
+    assert sess._ask_local("右下角那个", obs) is None
+
+
+def test_local_survives_a_server_that_drops_idle_connections():
+    """llama-server closes keep-alive connections after ~5 s; every later question used to fail once."""
+    import socket
+    import threading
+
+    from skydive_lite.local import _Slot
+    ls = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        for _ in range(3):
+            c, _addr = ls.accept()
+            c.recv(65536)
+            body = b'{"choices": [{"message": {"content": "ok"}}]}'
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n" % len(body) + body)
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    slot = _Slot(type("S", (), {"port": ls.getsockname()[1]})(), 0)
+    for _ in range(3):
+        assert slot.chat([{"role": "user", "content": "hi"}])["message"]["content"] == "ok"
+    ls.close()
+
+
+def _fake_app(root, pairs, lproj=False):
+    """An app bundle whose only content is an English/Chinese text table."""
+    import plistlib
+    res = root / "Demo.app" / "Contents" / "Resources"
+    if lproj:
+        for lang, i, enc in (("en", 0, "utf-8"), ("zh-Hans", 1, "utf-16")):
+            (res / f"{lang}.lproj").mkdir(parents=True)
+            (res / f"{lang}.lproj" / "M.strings").write_text(
+                "/* c */\n" + "\n".join(f'"k{n}" = "{p[i]}";' for n, p in enumerate(pairs)), encoding=enc)
+    else:
+        res.mkdir(parents=True)
+        (res / "M.loctable").write_bytes(plistlib.dumps(
+            {"en": {f"k{n}": p[0] for n, p in enumerate(pairs)}, "zh_CN": {f"k{n}": p[1] for n, p in enumerate(pairs)}}))
+    return str(root / "Demo.app")
+
+
+@pytest.mark.parametrize("lproj", [False, True])
+def test_names_reads_an_apps_own_translations(tmp_path, lproj):
+    from skydive_lite.names import Names
+    app = _fake_app(tmp_path, [("Stopwatch", "秒表"), ("Timers…", "计时器"), ("%d laps", "%d 圈"), ("Lap", "Lap")], lproj)
+    n = Names(cache_dir=str(tmp_path / "c"), sources=())
+    n._bundles[7] = app
+    assert n.others("秒表", 7) == [{"stopwatch"}, set()] and n.others("Timers", 7)[0] == {"计时器"}
+    assert set(n.own(7)) == {"秒表", "stopwatch", "计时器", "timers"}       # formats and untranslated texts are left out
+    assert n.others("秒表", 0) == [set(), set()] and n.own(999_999_999) == {}
+
+
+def test_names_common_dictionary_is_cached_and_drops_rare_senses(tmp_path):
+    from skydive_lite.names import Names
+    for i in range(5):
+        _fake_app(tmp_path / f"a{i}", [("Close", "关闭"), *([("Dismiss", "关闭")] if i == 0 else [])])
+    n = Names(cache_dir=str(tmp_path / "c"), sources=(str(tmp_path / "a*" / "*.app"),))
+    n.load_common()
+    assert n.others("关闭") == [set(), {"close"}]
+    again = Names(cache_dir=str(tmp_path / "c"), sources=())
+    again.load_common()
+    assert again.others("关闭") == [set(), {"close"}]
+
+
+def test_local_finds_english_buttons_by_chinese_names_and_avoids_lookalikes(tmp_path, monkeypatch):
+    from skydive_lite.names import Names
+    n = Names(cache_dir=str(tmp_path / "c"), sources=())
+    n._bundles[7] = _fake_app(tmp_path, [("Stopwatch", "秒表"), ("Polar", "极坐标")])
+    o = _screen(("AXButton", "Stopwatch", (0, 0, 90, 40)), ("AXButton", "Polar", (200, 0, 90, 40)),
+                ("AXButton", "Polar Log", (400, 0, 90, 40)))
+    o.pid = 7
+    lm, srv = _local(monkeypatch, point=(445, 20))
+    lm.names = n
+    assert lm.decide("切到秒表那一页", o).element.idx == 1 and lm.decide("选极坐标模板", o).element is None
+    assert srv.asked                                              # "极坐标模板" is not an exact name, so it looked
+    assert "太像" in lm.decide("双对数那个", o).why                  # Polar Log next to Polar: too alike to trust
+    lm.close()

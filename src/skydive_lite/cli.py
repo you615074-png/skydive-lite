@@ -109,6 +109,29 @@ def launch_eyes(a: argparse.Namespace) -> Any:
     return eyes
 
 
+def launch_local(a: argparse.Namespace) -> Any:
+    """The on-device model (loads in the background), or None with a one-line hint."""
+    from .local import LocalModel, why_unavailable
+    if a.no_local:
+        return None
+    if why := why_unavailable():
+        print(f"== 本地小模型未启用：{why}。按名字能对上的指令仍在本地执行，其余交给云端模型。")
+        return LocalModel(log=print, look=False)
+    print("== 本地小模型：Holo-3.1-0.8B，后台加载中（约 1.4 GB 内存；--no-local 关闭）")
+    return LocalModel(log=print)
+
+
+def cmd_local(a: argparse.Namespace) -> None:
+    from .local import FILES, MODEL_DIR, REPO, download, why_unavailable
+    if a.download:
+        print(f"来源：{REPO}")
+        download()
+    why = why_unavailable()
+    print(f"本地小模型：{'可用' if not why else '不可用，' + why}\n目录：{MODEL_DIR}")
+    for name, (size, _) in FILES.items():
+        print(f"  {name}  {size / 1e6:.0f} MB")
+
+
 def cmd_check(a: argparse.Namespace) -> None:
     from .desktop import CuaDriver, Desktop, front_app, screen_locked
     d = CuaDriver(permission_mode=a.permission_mode)
@@ -194,7 +217,7 @@ def cmd_live(a: argparse.Namespace) -> None:
         print("!! 当前终端没有“辅助功能”权限，退回 cua-driver（慢）。")
     inbox, speaker = Inbox(), Speaker(enabled=not a.no_speak)
     sources: list = []
-    stt = None
+    stt = local = None
     try:
         caps = get_caps(client, a, prof, 1280, 720)
         print("== " + summarize_caps(caps))
@@ -216,16 +239,20 @@ def cmd_live(a: argparse.Namespace) -> None:
         for s in sources:
             s.start()
 
+        local = launch_local(a)
+
         def make_cfg(task: str) -> RunConfig:
             return RunConfig(task=task, max_steps=a.steps, use_tools=caps.tools, keep_frames=a.keep_frames,
                              guard=not a.no_guard)
         sess = LiveSession(client, desk, caps, make_cfg, inbox, speaker, fast_path=not a.no_fast,
-                           sources=sources, idle_exit_s=a.idle_exit, watch=not a.no_watch)
+                           sources=sources, idle_exit_s=a.idle_exit, watch=not a.no_watch, local=local)
         recs = sess.run()
         print("\n== 会话记录（从说完/输入完到第一个动作，以及总耗时）")
         for r in recs:
             first = f"{r.seconds_to_first_action:.2f}s" if r.seconds_to_first_action is not None else "-"
             print(f"  [{r.path:5s}] {r.status:11s} 首动作 {first:>6s}  总 {r.seconds_total:5.1f}s  {r.text[:40]}")
+        if local is not None and local.feed_ms:
+            print(f"== 本地小模型看了 {local.fed} 张新画面")
         if sess.watcher is not None:
             print(f"== 后台画面采样 {sess.watcher.samples} 次；{sess.reused} 条指令直接用了预先采到的画面")
     finally:
@@ -234,6 +261,8 @@ def cmd_live(a: argparse.Namespace) -> None:
                 s.stop()
         if stt is not None:
             stt.close()
+        if local is not None:
+            local.close()
         speaker.stop()
         desk.close()
         if not a.keep_daemon:
@@ -287,6 +316,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--idle-exit", type=float, default=None, help="输入源结束后空闲多少秒退出（测试用）")
     p.add_argument("--no-speak", action="store_true", help="不用语音播报结果")
     p.add_argument("--no-fast", action="store_true", help="关闭本地快速通道（所有指令都交给模型）")
+    p.add_argument("--no-local", action="store_true", help="不用本地小模型（口语化的单步指令交给云端模型）")
     p.add_argument("--no-watch", action="store_true", help="关闭空闲时的后台画面采样")
     p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true")
@@ -308,6 +338,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-helper", action="store_true", help="不用常驻小程序")
     p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
     p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("local", help="查看或下载本地小模型（Holo-3.1-0.8B，约 1 GB）")
+    p.add_argument("--download", action="store_true", help="下载缺少的模型文件并校验")
+    p.set_defaults(fn=cmd_local)
 
     p = sub.add_parser("providers", help="列出内置的服务商预设")
     p.set_defaults(fn=cmd_providers)
