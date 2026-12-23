@@ -130,9 +130,11 @@ class OpenAICompat:
     def chat_stream(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]] | None = None,
                     max_tokens: int = 1500, temperature: float | None = 0.0,
                     on_call: Callable[[dict[str, Any], str], None] | None = None,
-                    should_abort: Callable[[], bool] | None = None) -> ChatResult:
+                    should_abort: Callable[[], bool] | None = None,
+                    on_text: Callable[[str], None] | None = None) -> ChatResult:
         """Streamed chat completion. `on_call(call, text_so_far)` fires as soon as each tool call is complete,
-        so the caller can act while the model is still writing the next calls."""
+        so the caller can act while the model is still writing the next calls; `on_text(text_so_far)` after each
+        piece of text."""
         body = self._body(messages, tools, max_tokens, temperature)
         body["stream"] = True
         body["stream_options"] = {"include_usage": True}
@@ -174,6 +176,8 @@ class OpenAICompat:
                     d = ch.get("delta") or {}
                     if d.get("content"):
                         text.append(d["content"] if isinstance(d["content"], str) else "")
+                        if on_text is not None:
+                            on_text("".join(text))
                     if d.get("reasoning_content"):
                         reasoning.append(d["reasoning_content"])
                     for tc in d.get("tool_calls") or []:

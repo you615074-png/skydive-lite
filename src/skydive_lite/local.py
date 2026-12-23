@@ -485,6 +485,26 @@ class LocalModel:
         d.looked, d.sure = name, sure
         return d
 
+    def find(self, name: str, obs: Observation) -> tuple[Element | None, str]:
+        """The control a planned step means when none carries exactly that name; (None, nearest guess) if unsure."""
+        self.wake()
+        els = candidates(obs)
+        if not els or obs.frame is None or not self.server.up:
+            return None, ""
+        with self._cv:
+            self._offer = None
+        try:
+            el, _ = self._look(obs.frame, els, name)
+            if el is None:
+                return None, ""
+            got = name_of(el)
+            sure = self._confirm(obs.frame, "点" + name, got)
+        except (OSError, http.client.HTTPException, ValueError, KeyError):
+            return None, ""
+        if sure[0] <= SURE_TEXT or sure[1] <= SURE_PICTURE:
+            return None, f"最像的是「{got[:20]}」，但没把握"
+        return pressable_for(obs, el), "看图"
+
     def _checked(self, e: Element, how: str) -> Decision:
         if RISKY.search(name_of(e)):
             return Decision(None, "可能难以撤销，交给大模型", how=how)

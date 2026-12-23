@@ -1,0 +1,197 @@
+"""Multi-step tasks, old way (one request per screen) against new way (planner.py), judged by the resulting state.
+
+  python bench/run_tasks.py --set cases_tasks --modes agent,plan [--reps 2] [task ...]
+
+Runs behind your windows: only the window opened for the task is captured, and only background presses are allowed (no
+mouse, no keys), so you can keep working. Costs cloud requests (~5 per task). See bench/flows for the pages.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import importlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, "..", "src"), HERE]
+from skydive_lite import native
+from skydive_lite.agent import Agent, RunConfig
+from skydive_lite.cli import add_model_args, get_caps, make_client
+from skydive_lite.desktop import CuaDriver, Desktop, screen_locked
+from skydive_lite.helper import Eyes
+from skydive_lite.local import LocalModel, name_of
+from skydive_lite.planner import Planner
+
+
+class OneWindow:
+    """The desktop, reduced to one window of ours that lies behind whatever the user is doing."""
+
+    def __init__(self, desk: Desktop, pid: int):
+        self.desk, self.pid = desk, pid
+        self.pressed: list[str] = []
+
+    def __getattr__(self, name: str):
+        return getattr(self.desk, name)
+
+    def observe(self, step: int, quiet: float | None = None):
+        w = max((w for w in native.windows_front_to_back() if w["pid"] == self.pid and w["layer"] == 0),
+                key=lambda w: w["bounds"]["width"] * w["bounds"]["height"])
+        self.desk._worked.add(self.pid)
+        o = self.desk.observe(step, only=w, quiet=quiet)
+        o.app, o.in_front, o.note = o.shown_app, True, ""
+        return o
+
+    def act(self, a, obs, caps):
+        if a.kind == "open_app":
+            return {"ok": True, "target": "已经打开"}
+        if a.kind == "wait":
+            return self.desk.act(a, obs, caps)
+        if a.kind != "click" or not a.target.is_element:
+            return {"ok": False, "error": "这次测试只能用编号或名字单击控件"}
+        e = obs.element(a.target.element)
+        self.desk._acted_at = time.monotonic()          # as Desktop.act does: the next look waits for a change after this
+        r = self.desk._press(a, obs)
+        if r is None:
+            return {"ok": False, "error": "这个控件不能在后台按"}
+        if r.get("ok"):
+            self.pressed.append(name_of(e))
+        return r
+
+
+def cpu_ticks() -> tuple[int, int]:
+    """(idle, total) CPU ticks of the whole machine since boot."""
+    libc = ctypes.CDLL(None)
+    buf, n = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+    libc.host_statistics(libc.mach_host_self(), 3, buf, ctypes.byref(n))      # HOST_CPU_LOAD_INFO
+    return buf[2], sum(buf)
+
+
+def idle_since(t: tuple[int, int]) -> float:
+    now = cpu_ticks()
+    return ((now[0] - t[0]) % 2**32) / max(1, (now[1] - t[1]) % 2**32)
+
+
+def wait_until_usable(need: float = 0.6, seconds: int = 3) -> None:
+    """Unlocked (a locked Mac shows no controls) and not busy with something else."""
+    good, told = 0, ""
+    while good < seconds:
+        t = cpu_ticks()
+        time.sleep(1)
+        why = "屏幕锁着，等解锁" if screen_locked() else "电脑很忙，等它空下来" if idle_since(t) < need else ""
+        good = 0 if why else good + 1
+        if why and why != told:
+            print(f"   {why}……", flush=True)
+            told = why
+
+
+def start(t: dict, tmp: str) -> tuple[int, str]:
+    if "page" in t:
+        state = os.path.join(tmp, "state.json")
+        if os.path.exists(state):
+            os.remove(state)
+        p = subprocess.Popen([os.path.join(tmp, "window"), os.path.join(HERE, "flows", t["page"] + ".html"),
+                              t["title"], "200", "150", "900", "580", state])
+        while not os.path.exists(state):
+            time.sleep(0.05)
+        wait_for_window(p.pid)
+        return p.pid, state
+    had = set(subprocess.run(["pgrep", "-x", t["app"]], capture_output=True, text=True).stdout.split())
+    subprocess.run(["open", "-g", "-n", "-a", t["app"]], check=True)
+    while not (new := set(subprocess.run(["pgrep", "-x", t["app"]], capture_output=True, text=True).stdout.split()) - had):
+        time.sleep(0.1)
+    pid = int(new.pop())
+    wait_for_window(pid)
+    return pid, ""
+
+
+def wait_for_window(pid: int) -> None:
+    end = time.time() + 15
+    while not any(w["pid"] == pid and w["layer"] == 0 for w in native.windows_front_to_back()):
+        if time.time() > end:
+            os.kill(pid, signal.SIGTERM)
+            raise SystemExit(f"窗口没有出现（pid {pid}）")
+        time.sleep(0.1)
+    time.sleep(0.8)
+
+
+def run(a, tasks, tmp, client, caps, desk, lm) -> None:
+    while not lm.server.up or not lm.names._common:
+        time.sleep(0.05)
+    rows = []
+    modes = a.modes.split(",")
+    for rep in range(a.reps):
+        for name in a.tasks or tasks:
+            todo = list(modes if rep % 2 == 0 else modes[::-1])
+            while todo:
+                mode, t = todo[0], tasks[name]
+                wait_until_usable()
+                ticks = cpu_ticks()
+                pid, state = start(t, tmp)
+                env, lines = OneWindow(desk, pid), []
+                cfg = RunConfig(task=t["task"], use_tools=caps.tools, trace_dir=os.path.join(tmp, "runs"))
+                try:
+                    r = Planner(client, env, caps, cfg, lm, log=lines.append).run() if mode == "plan" else \
+                        Agent(client, env, caps, cfg, log=lines.append).run()
+                    time.sleep(0.5)
+                    s = json.load(open(state)) if state else {name_of(e): e.value for e in env.observe(0).elements}
+                finally:
+                    os.kill(pid, signal.SIGTERM)
+                idle = idle_since(ticks)
+                if idle < 0.45 or screen_locked():      # disturbed from outside: means nothing, run it again
+                    print(f"   {name} {mode} 作废：{'锁屏' if screen_locked() else f'运行时电脑只有 {idle:.0%} 空闲'}"
+                          f"（{r.seconds:.1f}s，{r.status}）", flush=True)
+                    continue
+                todo.pop(0)
+                ok = r.status == t.get("status", "done") and bool(t["check"](s, env.pressed, r.summary))
+                rows.append({"task": name, "mode": mode, "ok": ok, "status": r.status, "s": round(r.seconds, 1),
+                             "turns": r.steps, "in": r.usage.input, "out": r.usage.output, "presses": len(env.pressed),
+                             "idle": round(idle, 2),
+                             "summary": r.summary, "log": lines, "handover": any(x.startswith("== 清单走不通") for x in lines)})
+                print(f"{name:10s} {mode:6s} {'✓' if ok else '✗'} {r.status:10s} {r.seconds:5.1f}s {r.steps:2d} 轮 "
+                      f"{len(env.pressed):2d} 次点击{'（中途改为一步一步）' if rows[-1]['handover'] else ''}", flush=True)
+                if a.v or not ok:
+                    print("\n".join("      " + x[:230] for x in lines), "\n      state:", json.dumps(s, ensure_ascii=False)[:500])
+                if a.out:
+                    json.dump(rows, open(a.out, "w"), ensure_ascii=False, indent=0)
+    for mode in modes:
+        k = [x for x in rows if x["mode"] == mode]
+        ts = sorted(x["s"] for x in k)
+        print(f"{mode}: 成功 {sum(x['ok'] for x in k)}/{len(k)}，耗时中位 {(ts[(len(ts) - 1) // 2] + ts[len(ts) // 2]) / 2:.1f}s，合计 {sum(ts):.0f}s")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    add_model_args(ap)
+    ap.add_argument("--set", default="cases_tasks")
+    ap.add_argument("--modes", default="agent,plan")
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--out")
+    ap.add_argument("-v", action="store_true")
+    ap.add_argument("tasks", nargs="*")
+    a = ap.parse_args()
+    a.reprobe = False
+    for sig in (signal.SIGTERM, signal.SIGALRM, signal.SIGHUP):      # stopped from outside: still close what we opened
+        signal.signal(sig, lambda *_: sys.exit(1))
+    tasks = importlib.import_module(a.set).TASKS
+    tmp = tempfile.mkdtemp()
+    subprocess.run(["swiftc", "-O", os.path.join(HERE, "flows", "window.swift"), "-o", os.path.join(tmp, "window")], check=True)
+    client, prof = make_client(a)
+    caps = get_caps(client, a, prof, 1280, 720)
+    desk, lm = Desktop(CuaDriver(), eyes=Eyes.launch()), LocalModel()
+    try:
+        run(a, tasks, tmp, client, caps, desk, lm)
+    finally:
+        lm.close()
+        desk.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

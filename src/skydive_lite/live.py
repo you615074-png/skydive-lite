@@ -417,12 +417,12 @@ class TimedEnv:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.env, name)
 
-    def observe(self, step: int) -> Any:
+    def observe(self, step: int, **kw: Any) -> Any:
         if self.primed is not None:
             obs, self.primed = self.primed, None
             obs.step = step
             return obs
-        return self.env.observe(step)
+        return self.env.observe(step, **kw)
 
     def act(self, a: Any, obs: Any, caps: Any) -> dict[str, Any]:
         r = self.env.act(a, obs, caps)
@@ -446,7 +446,7 @@ class LiveSession:
     def __init__(self, brain: Any, desk: Any, caps: Any, make_cfg: Callable[[str], Any], inbox: Inbox,
                  speaker: Speaker, fast_path: bool = True, log: Callable[[str], None] = print,
                  sources: list[Any] | None = None, idle_exit_s: float | None = None, watch: bool = True,
-                 local: Any = None):
+                 local: Any = None, plan: bool = True):
         self.brain, self.caps, self.make_cfg, self.inbox, self.speaker = brain, caps, make_cfg, inbox, speaker
         self.env = TimedEnv(desk)
         self.fast_path, self.log = fast_path, log
@@ -454,6 +454,7 @@ class LiveSession:
         self.idle_exit_s = idle_exit_s
         self.records: list[TurnRecord] = []
         self.local = local                   # local.LocalModel, or None
+        self.plan = plan                     # let the cloud model list all steps at once where that is possible
         self.watcher = ScreenWatcher(desk, on_look=self._show_local) if watch else None
         self.memory: list[str] = []          # short summaries of finished tasks, carried into the next task
         self.reused = 0                      # commands served from the watcher's pre-captured observation
@@ -473,6 +474,7 @@ class LiveSession:
 
     def _loop(self) -> list[TurnRecord]:
         from .agent import Agent
+        from .planner import Planner, usable
         idle_since = time.time()
         while True:
             if self.watcher is not None:
@@ -528,7 +530,9 @@ class LiveSession:
                 self.env.primed = cached        # the model's first look reuses the frame we already have
                 self.reused += 1
             cfg = self.make_cfg(task)
-            agent = Agent(self.brain, self.env, self.caps, cfg, log=self.log)
+            agent: Any = (Planner(self.brain, self.env, self.caps, cfg, self.local, log=self.log)
+                          if self.plan and usable(self.env, self.caps, self.local) else
+                          Agent(self.brain, self.env, self.caps, cfg, log=self.log))
             agent.inbox = self.inbox
             if self.fast_path:
                 agent.quick = self._quick

@@ -1,0 +1,22 @@
+<!doctype html><meta charset=utf-8><title>云盘</title>
+<style>body{font:14px -apple-system;margin:0;display:flex;height:100vh;color:#222}#n{width:150px;background:#f3f4f6;padding:12px}#n div{padding:8px;border-radius:7px}#n .on{background:#dbeafe}#m{flex:1;padding:12px 18px;transition:opacity .1s;position:relative}
+.r{display:flex;align-items:center;gap:10px;padding:9px 4px;border-bottom:1px solid #eee}.r span:first-child{flex:1}.s{width:70px;color:#777}.i{width:26px;height:26px;border-radius:6px;text-align:center;line-height:26px;background:#f3f4f6;cursor:pointer}
+.pop{position:absolute;right:20px;top:90px;background:#fff;border:1px solid #ccc;border-radius:10px;box-shadow:0 6px 20px #0002;padding:6px;width:170px}.pop div{padding:8px 10px}.dlg{position:absolute;left:120px;top:110px;width:360px;background:#fff;border:1px solid #bbb;border-radius:12px;box-shadow:0 10px 40px #0004;padding:16px}
+button{font:14px -apple-system;padding:7px 14px;border-radius:7px;border:1px solid #bbb;background:#fff;margin:3px}.p{background:#2563eb;color:#fff}[role=button]{cursor:pointer}</style>
+<div id=n></div><div id=m></div>
+<script>
+const S={dir:'全部文件',sort:'名称',files:[{n:'发票.pdf',z:320,d:'全部文件'},{n:'海边.jpg',z:4100,d:'全部文件'},{n:'旧草稿.txt',z:2,d:'全部文件'},{n:'会议录音.m4a',z:18200,d:'全部文件'},{n:'课程表.png',z:760,d:'全部文件'},{n:'演示视频.mp4',z:15900,d:'全部文件'},{n:'发票.pdf',z:280,d:'报销'}],star:[],menu:null,dlg:null,to:null,bin:[],log:[]};let q=null;
+function go(e,f){S.log.push(e.getAttribute('aria-label')||e.innerText);f();m.style.opacity=.4;clearTimeout(q);q=setTimeout(R,150)}
+const B=(t,f,c='')=>`<button class="${c}" onclick="go(this,()=>{${f}})">${t}</button>`,I=(t,a,f)=>`<div class=i role=button aria-label="${a}" onclick="go(this,()=>{${f}})">${t}</div>`,D=(t,f,c='')=>`<div role=button class="${c}" onclick="go(this,()=>{${f}})">${t}</div>`;
+const size=z=>z>=1000?(z/1000).toFixed(1)+' MB':z+' KB';
+function R(){m.style.opacity=1;n.innerHTML=['全部文件','报销','照片','回收站'].map(d=>D(d,`S.dir='${d}';S.menu=null;S.dlg=null`,S.dir==d?'on':'')).join('');
+ let h=`<b>${S.dir}</b>　排序：`+B('名称',`S.sort='名称'`,S.sort=='名称'?'p':'')+B('大小',`S.sort='大小'`,S.sort=='大小'?'p':'');
+ let l=S.dir=='回收站'?S.bin:S.files.filter(f=>f.d==S.dir);l=[...l].sort((a,b)=>S.sort=='大小'?b.z-a.z:a.n.localeCompare(b.n,'zh'));
+ h+=l.map(f=>`<div class=r><span>${f.n}${S.star.includes(f.n)?' ★':''}</span><span class=s>${size(f.z)}</span>`+(S.dir=='回收站'?'':I(S.star.includes(f.n)?'★':'☆','星标 '+f.n,`S.star.includes('${f.n}')?S.star=S.star.filter(x=>x!='${f.n}'):S.star.push('${f.n}')`)+I('⋯','更多 '+f.n,`S.menu='${f.n}'`))+'</div>').join('')||'<p>空的</p>';
+ if(S.menu)h+='<div class=pop>'+D('重命名','S.menu=null')+D('移动到…',`S.dlg='move';S.to=null`)+D('下载','S.menu=null')+D('删除',`S.dlg='del'`)+'</div>';
+ if(S.dlg=='move')h+=`<div class=dlg><p>把「${S.menu}」移动到：</p>`+['报销','照片'].map(d=>`<label><input type=radio name=t ${S.to==d?'checked':''} onclick="S.to='${d}';S.log.push('${d}')"> ${d}</label>　`).join('')+'<p>'+B('移动',`if(S.to){if(S.files.some(f=>f.n==S.menu&&f.d==S.to))S.dlg='dup';else{S.files.find(f=>f.n==S.menu&&f.d==S.dir).d=S.to;S.dlg=S.menu=null}}`,'p')+B('取消','S.dlg=S.menu=null')+'</p></div>';
+ if(S.dlg=='dup')h+=`<div class=dlg><p>「${S.to}」里已经有「${S.menu}」，继续会覆盖原来的文件。</p>`+B('确定',`S.files=S.files.filter(f=>!(f.n==S.menu&&f.d==S.to));S.files.find(f=>f.n==S.menu&&f.d==S.dir).d=S.to;S.over=1;S.dlg=S.menu=null`,'p')+B('保留两个',`const f=S.files.find(f=>f.n==S.menu&&f.d==S.dir);f.d=S.to;f.n=f.n.replace('.',' 2.');S.dlg=S.menu=null`)+B('取消','S.dlg=S.menu=null')+'</div>';
+ if(S.dlg=='del')h+=`<div class=dlg><p>删除「${S.menu}」？30 天内可以在回收站找回。</p>`+B('取消','S.dlg=S.menu=null')+B('删除',`S.bin.push(S.files.find(f=>f.n==S.menu&&f.d==S.dir));S.files=S.files.filter(f=>!(f.n==S.menu&&f.d==S.dir));S.dlg=S.menu=null`,'p')+'</div>';
+ m.innerHTML=h}
+R();
+</script>

@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>Photo editor</title>
+<style>body{margin:0;font:14px -apple-system;background:#1c1c1e;color:#eee}header{padding:10px 18px;background:#2c2c2e}button{padding:7px 14px;border:0;border-radius:6px;background:#48484a;color:#fff;margin:3px}button.on{background:#0a84ff}button.p{background:#30d158;color:#000}.v{margin:18px 30px;width:420px;height:230px;border-radius:8px}aside{position:fixed;right:0;top:54px;width:250px;bottom:0;background:#2c2c2e;padding:14px}</style>
+<header id=n></header><div class=v id=v></div><aside id=m></aside>
+<script>
+const S={tool:null,crop:null,filter:null,rot:0,fmt:'JPEG',quality:'High',saved:null,pend:null,log:[]};let q=null;
+const P={Crop:['1:1','4:3','16:9'],Filters:['Mono','Vivid','Warm','Cool'],Export:['JPEG','PNG','HEIC']};
+function B(t,f,c=''){return `<button class="${c}" onclick="A(()=>{${f}})">${t}</button>`}
+function A(f){S.log.push(event.target.innerText);f();m.style.opacity=.4;clearTimeout(q);q=setTimeout(R,180)}
+function R(){m.style.opacity=1;v.style.background=S.filter=='Mono'?'linear-gradient(135deg,#999,#333)':'linear-gradient(135deg,#f59e0b,#ec4899)';v.style.width=S.crop=='1:1'?'230px':'420px';v.style.transform=`rotate(${S.rot}deg)`;
+ n.innerHTML=['Crop','Rotate','Filters','Export'].map(t=>B(t,`S.tool='${t}';S.pend=null`,S.tool==t?'on':'')).join('');let h='';
+ if(!S.tool)h='<p>Choose a tool above.</p>';
+ else if(S.tool=='Rotate')h='<h3>Rotate</h3>'+B('Rotate left','S.rot-=90')+B('Rotate right','S.rot+=90');
+ else{h=`<h3>${S.tool}</h3>`+P[S.tool].map(o=>B(o,`S.pend='${o}'`,S.pend==o?'on':'')).join('');
+  h+='<br><br>'+(S.tool=='Export'?B('Save',`S.fmt=S.pend||S.fmt;S.saved=S.fmt;S.tool=null`,'p'):B('Apply',`S['${S.tool=='Crop'?'crop':'filter'}']=S.pend;S.tool=null`,'p'))+B('Cancel','S.tool=null')}
+ if(S.saved)h+=`<p>Saved as ${S.saved}</p>`;m.innerHTML=h}
+R();
+</script>

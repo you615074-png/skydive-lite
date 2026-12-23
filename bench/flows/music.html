@@ -1,0 +1,19 @@
+<!doctype html><meta charset=utf-8><title>Music</title>
+<style>body{font:14px -apple-system;margin:0;background:#18181b;color:#eee;height:100vh;display:grid;grid-template:1fr 74px/170px 1fr}#n{background:#101012;padding:12px}#n button{display:block;width:100%;text-align:left}#m{padding:14px 20px;transition:opacity .15s}#b{grid-column:1/3;background:#27272a;display:flex;align-items:center;gap:10px;padding:0 18px}
+button{font:14px -apple-system;background:none;border:0;color:#ddd;padding:8px 10px;border-radius:7px}button.on{color:#34d399}.r{display:flex;align-items:center;gap:8px;border-bottom:1px solid #2c2c30}.r span{flex:1}.box{background:#222;border-radius:12px;padding:12px;margin-top:10px;max-width:420px}.p{background:#34d399;color:#000}</style>
+<div id=n></div><div id=m></div><div id=b></div>
+<script>
+const P={Focus:['Slow River','Night Drive','Paper Moon'],Workout:['Red Line','Go Again'],'Road Trip':['Night Drive','Long Way Home']};
+const S={page:'Home',list:null,play:null,on:false,shuffle:false,repeat:false,liked:[],timer:null,pick:null,quality:'Normal',sub:null,log:[]};let q=null;
+function go(e,f){S.log.push(e.getAttribute('aria-label')||e.innerText);f();m.style.opacity=.3;clearTimeout(q);q=setTimeout(R,200)}
+const B=(t,f,c='',a='')=>`<button class="${c}" ${a?`aria-label="${a}"`:''} onclick="go(this,()=>{${f}})">${t}</button>`;
+function R(){m.style.opacity=1;n.innerHTML=['Home','Library','Settings'].map(p=>B(p,`S.page='${p}';S.list=null;S.sub=null`,S.page==p?'on':'')).join('');let h=`<h2>${S.list||S.sub||S.page}</h2>`;
+ if(S.list)h+=B('Back','S.list=null')+P[S.list].map(t=>`<div class=r><span>${t}</span>`+B('▶',`S.play='${t}';S.on=true`,'','Play '+t)+B(S.liked.includes(t)?'♥':'♡',`S.liked.includes('${t}')?S.liked=S.liked.filter(x=>x!='${t}'):S.liked.push('${t}')`,S.liked.includes(t)?'on':'','Like '+t)+'</div>').join('');
+ else if(S.page=='Library')h+=Object.keys(P).map(l=>B(l,`S.list='${l}'`)).join('');
+ else if(S.page=='Settings'){if(S.sub=='Sleep timer')h+=B('Back','S.sub=null')+'<div class=box>'+['15 minutes','30 minutes','1 hour'].map(t=>B(t,`S.pick='${t}'`,S.pick==t?'on':'')).join('')+'<br>'+B('Start timer','S.timer=S.pick;S.sub=null','p')+'</div>';
+  else if(S.sub=='Audio quality')h+=B('Back','S.sub=null')+['Low','Normal','Lossless'].map(t=>B(t,`S.quality='${t}'`,S.quality==t?'on':'')).join('');
+  else h+=B('Audio quality',`S.sub='Audio quality'`)+B('Sleep timer',`S.sub='Sleep timer'`)+(S.timer?`<p>Music stops in ${S.timer}</p>`:'')}
+ else h+='<p>Good evening. Pick something from your library.</p>';
+ m.innerHTML=h;b.innerHTML=B('⏮','','','Previous')+B(S.on?'⏸':'▶','S.on=!S.on','',S.on?'Pause':'Play')+B('⏭','','','Next')+`<span style="flex:1">${S.play||'Nothing playing'}</span>`+B('⤨','S.shuffle=!S.shuffle',S.shuffle?'on':'','Shuffle')+B('↻','S.repeat=!S.repeat',S.repeat?'on':'','Repeat')}
+R();
+</script>

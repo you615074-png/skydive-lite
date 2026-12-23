@@ -169,11 +169,13 @@ def cmd_probe(a: argparse.Namespace) -> None:
 def cmd_run(a: argparse.Namespace) -> None:
     from .agent import Agent, RunConfig
     from .desktop import CuaDriver, Desktop, screen_locked
+    from .planner import Planner, usable
     client, prof = make_client(a)
     if screen_locked():
         raise SystemExit("屏幕已锁定，解锁后再运行。")
     d = CuaDriver(permission_mode=a.permission_mode)
     d.start()
+    local = None
     from . import native
     desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, with_elements=not a.no_elements,
                    dry_run=a.dry_run, view=a.view, use_native=not a.no_native, eyes=launch_eyes(a))
@@ -190,13 +192,18 @@ def cmd_run(a: argparse.Namespace) -> None:
                         keep_frames=a.keep_frames, refine=a.refine, guard=not a.no_guard)
         if a.trace_dir:
             cfg.trace_dir = os.path.expanduser(a.trace_dir)
-        res = Agent(client, desk, caps, cfg).run()
+        if not a.no_plan and not a.dry_run:
+            local = launch_local(a)
+        res = (Planner(client, desk, caps, cfg, local) if usable(desk, caps, local) else
+               Agent(client, desk, caps, cfg)).run()
         u = res.usage
         print(f"== {res.status}  {res.steps} 步  {res.seconds:.1f}s  tokens in={u.input} (缓存 {u.cached}) out={u.output}")
         if res.summary:
             print("   " + res.summary)
         print("   轨迹：" + res.trace_path)
     finally:
+        if local is not None:
+            local.close()
         desk.close()
         if not a.keep_daemon:
             d.stop()
@@ -245,7 +252,7 @@ def cmd_live(a: argparse.Namespace) -> None:
             return RunConfig(task=task, max_steps=a.steps, use_tools=caps.tools, keep_frames=a.keep_frames,
                              guard=not a.no_guard)
         sess = LiveSession(client, desk, caps, make_cfg, inbox, speaker, fast_path=not a.no_fast,
-                           sources=sources, idle_exit_s=a.idle_exit, watch=not a.no_watch, local=local)
+                           sources=sources, idle_exit_s=a.idle_exit, watch=not a.no_watch, local=local, plan=not a.no_plan)
         recs = sess.run()
         print("\n== 会话记录（从说完/输入完到第一个动作，以及总耗时）")
         for r in recs:
@@ -305,6 +312,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-native", action="store_true", help="不直接发系统输入事件，全部走 cua-driver（慢）")
     p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true", help="关闭系统弹窗/验证码/支付页面的自动停止（不建议）")
+    p.add_argument("--no-local", action="store_true", help="不用本地小模型（同时关闭一次列完步骤的方式）")
+    p.add_argument("--no-plan", action="store_true", help="每看一次画面只做一步，不让模型一次列完所有步骤")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("live", help="实时会话：持续接收语音/文字指令，执行中可插话、打断")
@@ -317,6 +326,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-speak", action="store_true", help="不用语音播报结果")
     p.add_argument("--no-fast", action="store_true", help="关闭本地快速通道（所有指令都交给模型）")
     p.add_argument("--no-local", action="store_true", help="不用本地小模型（口语化的单步指令交给云端模型）")
+    p.add_argument("--no-plan", action="store_true", help="每看一次画面只做一步，不让模型一次列完所有步骤")
     p.add_argument("--no-watch", action="store_true", help="关闭空闲时的后台画面采样")
     p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true")
