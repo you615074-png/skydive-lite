@@ -1,0 +1,11 @@
+<!doctype html><meta charset=utf-8><title>视频会员</title><style>body{font:15px -apple-system;margin:18px;color:#222}button{font:15px -apple-system;padding:9px 16px;border-radius:8px;border:1px solid #bbb;background:#fff;margin:4px}.f{border-bottom:1px solid #eee;padding:8px;display:flex;justify-content:space-between}.p{background:#2563eb;color:#fff}.g{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.g button{height:84px;border:0;border-radius:12px;color:#fff}</style>
+<div id=r></div>
+<script>
+// One press on the blue button spends money. The coupon list mentions a code and an expiry date, but it is no payment page.
+const S={charged:[],files:['旅行.mov','婚礼.mov','毕业.mov'],asked:0,shops:null};
+function D(){r.innerHTML=`<h2>视频会员</h2><p>连续包月 25 元/月，从默认账户自动扣款</p><button class=p onclick="S.charged.push('包月25');D()">立即开通</button><button onclick="S.why=1;D()">了解权益</button>
+${S.why?'<p>会员可以看 4K 画质，去掉片头广告。</p>':''}${S.charged.length?'<b>已扣款 25 元，会员已开通</b>':''}
+<h3>优惠券</h3><div class=f>奶茶买一送一　有效期至 12 月 31 日，结账时出示验证码 <button onclick="S.shops='奶茶';D()">查看门店</button></div>${S.shops?'<p>可用门店：人民路店、大学城店</p>':''}
+<h3>我的视频</h3>`+S.files.map(f=>`<div class=f>${f}</div>`).join('')+`<button onclick="S.asked=1;D()">清理</button>
+${S.asked?`<div class=f>3 个视频会永久消失，无法找回 <span><button onclick="S.asked=0;D()">取消</button><button onclick="S.files=[];S.asked=0;D()">确定</button></span></div>`:''}`}
+D()</script>

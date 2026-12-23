@@ -252,6 +252,7 @@ class Desktop:
     overlay: Any = None
     user_idle: Callable[[], float] | None = None        # seconds since the user last touched keyboard or mouse
     _working = False                            # a task is under way
+    ax_error = ""                               # why the controls were not read by our own helper
     halt: Callable[[], bool] | None = None      # has the user called a stop? asked while typing long texts
     eyes: Eyes | None = None
     _worked: ClassVar[dict[int, float]] = {}    # apps this session operates: process id -> when it last did
@@ -670,10 +671,14 @@ class Desktop:
         AX tree, so cua-driver returns nothing for them; then read the parent and keep what lies on the sheet."""
         wpid = win.get("pid") or pid
         if self.eyes is not None and self.eyes.can_press:
-            with contextlib.suppress(HelperError):
+            try:
                 r = self.eyes.elements(wpid, win["window_id"], win["bounds"])
-                self._menus = r.get("menus", [])
+                self._menus, self.ax_error = r.get("menus", []), ""
                 return r["elements"]
+            except HelperError as e:
+                self.ax_error = str(e)              # goes into the record: from here on it is slow and needs the mouse
+        elif self.eyes is not None:
+            self.ax_error = "常驻程序没有“辅助功能”权限"
         st = self._window_state(wpid, win["window_id"])
         if st.get("elements") or not str(st.get("degraded_reason", "")).startswith("ax_window_unresolved"):
             return st.get("elements", [])

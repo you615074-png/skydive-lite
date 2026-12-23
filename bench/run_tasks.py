@@ -43,6 +43,7 @@ class OneWindow:
     def __init__(self, desk: Desktop, pid: int):
         self.desk, self.pid = desk, pid
         self.pressed: list[str] = []
+        self.slow: set[str] = set()             # why controls had to be read the slow way
 
     def __getattr__(self, name: str):
         return getattr(self.desk, name)
@@ -54,6 +55,8 @@ class OneWindow:
             raise WindowGone
         self.desk._worked[self.pid] = float("inf")
         o = self.desk.observe(step, only=w)
+        if self.desk.ax_error:
+            self.slow.add(f"第 {step} 眼：{self.desk.ax_error}")
         o.app, o.in_front, o.note = o.shown_app, True, ""
         return o
 
@@ -183,6 +186,8 @@ def run(a, tasks, tmp, client, caps, desk) -> None:
                       f"{len(env.pressed):2d} 次点击", flush=True)
                 if a.v or not ok:
                     print("\n".join("      " + x[:230] for x in [*lines, r.summary, *("问：" + q for q in asked)]), "\n      state:", json.dumps(s, ensure_ascii=False)[:500])
+                if env.slow:
+                    print("      读控件走了备用方式：", "；".join(sorted(env.slow)))
                 if a.out:
                     json.dump(rows, open(a.out, "w"), ensure_ascii=False, indent=0)
     ts = [x["s"] for x in rows]

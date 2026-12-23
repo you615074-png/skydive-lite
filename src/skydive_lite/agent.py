@@ -84,6 +84,7 @@ def system_prompt(caps: Capabilities, use_tools: bool, w: int, h: int, max_actio
    发送、删除、发布、清空这类收不回的动作照常输出，程序会先问用户同不同意，不用你自己再问；但要在说明里写清楚它的后果，例如“点确定，永久删除这段聊天”。用户不同意就不要换别的办法去做。
    只有用户才知道的信息（发给谁、要哪一个）缺了才用 ask_user 提问。任务里要的东西画面上确实没有、也没有入口时，直接 fail 说明，不要反复找。
    画面上没有任务要的那样东西时（比如货架上没有这种水果）：能滚动就滚动看一次，还没有就直接 fail 说没有。不要去点帮助、购物袋、设置、开关、菜单栏碰运气，那会改动用户的东西。
+   整件事在这个应用里就没有入口（比如在邮箱里买火车票）、合适的应用又打不开时，也直接 fail 说做不到。不要翻用户的邮件、消息、文件找入口：看过就变成已读了。
 5. 每次给出动作前，先用一两句话写出：截图里当前的状态、任务已完成到哪一步、接下来要做什么。
 6. 任务完成后调用 done 并写明结果；确实无法完成时调用 fail 说明原因。done 要单独作为一轮输出：先执行动作、看到新截图确认结果后再 done。
 7. 程序会等界面和网页加载稳定后才给你新截图，通常不需要主动 wait；只有截图里明显还在加载（空白页、转圈、进度条）时才 wait。
@@ -420,7 +421,8 @@ class Agent:
                     trace.frame(step, obs.frame.jpeg)
                 trace.write("observe", step=step, app=obs.app, changed=obs.changed, n_elements=len(obs.elements),
                             img=f"{obs.frame.model_w}x{obs.frame.model_h}" if obs.frame else None,
-                            ms=round((time.time() - t_obs) * 1000), system_prompt=obs.system_prompt)
+                            ms=round((time.time() - t_obs) * 1000), system_prompt=obs.system_prompt,
+                            **({"ax_error": e} if (e := getattr(self.env, "ax_error", "")) else {}))
                 blocker = self._blocker(obs)
                 prefix_lines = []
                 if lines and not cfg.use_tools:

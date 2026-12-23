@@ -247,18 +247,30 @@ func leave() -> Never {
     exit(0)
 }
 
+func frame(_ e: AXUIElement) -> CGRect? {
+    guard let a = one(e, "AXPosition"), let b = one(e, "AXSize") else { return nil }
+    var p = CGPoint.zero, s = CGSize.zero
+    AXValueGetValue(a as! AXValue, .cgPoint, &p); AXValueGetValue(b as! AXValue, .cgSize, &s)
+    return CGRect(origin: p, size: s)
+}
 func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, budget: Double) {
     let t0 = Date()
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 1.0)
     var root: AXUIElement?
-    for w in one(app, "AXWindows") as? [AXUIElement] ?? [] {
+    let windows = one(app, "AXWindows") as? [AXUIElement] ?? []
+    for w in windows {
         if windowID(w) == window { root = w; break }
         // a sheet (save dialog etc.) has its own window number but lives inside its parent's tree
         for c in one(w, "AXChildren") as? [AXUIElement] ?? [] where text(one(c, "AXRole")) == "AXSheet" && windowID(c) == window { root = c; break }
         if root != nil { break }
     }
-    guard let root else { return reply(id, ["ok": false, "error": "no accessibility window"]) }
+    if root == nil {                       // the app does not tell the number of its windows: the one at the same place
+        let same = windows.filter { guard let f = frame($0) else { return false }
+            return abs(f.minX - clip.minX) < 2 && abs(f.minY - clip.minY) < 2 && abs(f.width - clip.width) < 2 && abs(f.height - clip.height) < 2 }
+        if same.count == 1 { root = same[0] }
+    }
+    guard let root else { return reply(id, ["ok": false, "error": "no accessibility window (\(windows.count) others)"]) }
     let first = awakened.insert(pid).inserted, waking = first && wake(app, pid)
     var els: [AXUIElement] = [], out: [[String: Any]] = [], visited = 0, cut = false, page = false
     var t1 = t0
