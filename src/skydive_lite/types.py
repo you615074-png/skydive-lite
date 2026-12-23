@@ -119,6 +119,7 @@ class Observation:
     shown_app: str = ""          # app that owns that window (differs from `app` when it lies behind)
     in_front: bool = True        # False: the window lies behind the app the user is in
     uninvited: bool = False      # a window the user has not asked us to look at: stays on this computer
+    blind: bool = False          # ... and so the model has been shown nothing yet
     others: list[str] = field(default_factory=list)      # then: the apps with a window on the screen, front to back
     menus: list[str] = field(default_factory=list)       # names in the menu bar of the app
     system_prompt: str = ""      # process name of an on-screen macOS permission/auth prompt, if any

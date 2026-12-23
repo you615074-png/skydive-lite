@@ -211,6 +211,8 @@ func readText(_ id: Int) {
 var lists: [(gen: Int, els: [AXUIElement])] = []      // the last few element lists; tokens are "e<gen>:<index>"
 var listGen = 0
 var awakened: Set<pid_t> = []
+/// The three buttons of every title bar have no names of their own.
+let titleButtons = ["AXCloseButton": "关闭窗口", "AXMinimizeButton": "最小化窗口", "AXZoomButton": "缩放窗口", "AXFullScreenButton": "全屏"]
 let attrs = ["AXRole", "AXDescription", "AXTitle", "AXValue", "AXPosition", "AXSize", "AXEnabled", "AXChildren", "AXSubrole"]
 
 let named: Set<String> = ["AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXPopUpButton", "AXMenuButton", "AXRadioButton", "AXComboBox", "AXImage"]
@@ -276,6 +278,7 @@ func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, b
         if s.width > 0, s.height > 0, !f.intersects(clip) || s.width < 2 || s.height < 2 { return }
         let secure = v[8] as? String == "AXSecureTextField"
         var label = text(v[1])
+        if label.isEmpty, let what = v[8] as? String, let n = titleButtons[what] { label = n }
         if label.isEmpty, text(v[2]).isEmpty, s.width > 0, named.contains(role) {
             let x = get(e, ["AXPlaceholderValue", "AXHelp"]); label = x.lazy.map(text).first { !$0.isEmpty } ?? ""
         }
@@ -330,7 +333,7 @@ func menu(_ id: Int, pid: pid_t, path: [String]) {
             here = (one(here[i], "AXChildren") as? [AXUIElement] ?? []).flatMap { one($0, "AXChildren") as? [AXUIElement] ?? [] }
         }
     }
-    guard let item = found, path.count > 1 else { return reply(id, ["result": "missing", "at": 0, "items": here.map { text(one($0, "AXTitle")) }.filter { !$0.isEmpty }]) }
+    guard let item = found else { return reply(id, ["result": "missing", "at": 0, "items": here.map { text(one($0, "AXTitle")) }.filter { !$0.isEmpty }]) }
     if (one(item, "AXEnabled") as? Bool) == false { return reply(id, ["result": "disabled"]) }
     if let sub = one(item, "AXChildren") as? [AXUIElement], !sub.isEmpty {        // a submenu, not a command
         return reply(id, ["result": "missing", "at": path.count, "items": sub.flatMap { one($0, "AXChildren") as? [AXUIElement] ?? [] }.map { text(one($0, "AXTitle")) }.filter { !$0.isEmpty }])

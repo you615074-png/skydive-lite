@@ -599,17 +599,18 @@ def capture_available() -> bool:
     return _ok and _io is not None
 
 
-def capture(without: set[str] | frozenset[str] = frozenset()) -> Shot | None:
-    """Capture the main display in pixels, leaving out the windows of the apps in `without`. None if not possible."""
+def capture(without: set[str] | frozenset[str] = frozenset(), only: list[int] | None = None) -> Shot | None:
+    """Capture the main display in pixels, leaving out the windows of the apps in `without`; with `only`, everything but
+    those windows is left out. None if not possible."""
     if not capture_available():
         return None
-    if OURS or (without and any(w["app_name"] in without for w in windows_front_to_back())):
-        return _capture_without(without)
+    if only or OURS or (without and any(w["app_name"] in without for w in windows_front_to_back())):
+        return _capture_without(without, set(only or ()))
     img = _cg.CGDisplayCreateImage(_cg.CGMainDisplayID())
     return Shot(img) if img else None
 
 
-def _capture_without(apps: set[str] | frozenset[str]) -> Shot | None:
+def _capture_without(apps: set[str] | frozenset[str], only: set[int]) -> Shot | None:
     fn = getattr(_cg, "CGWindowListCreateImageFromArray", None)
     infos = _cg.CGWindowListCopyWindowInfo(1, 0) if fn is not None else None      # on-screen windows and the desktop
     if fn is None or not infos:
@@ -619,7 +620,8 @@ def _capture_without(apps: set[str] | frozenset[str]) -> Shot | None:
     try:
         for i in range(_cf.CFArrayGetCount(infos)):
             d = _cf.CFArrayGetValueAtIndex(infos, i)
-            if _str(d, "kCGWindowOwnerName") not in apps and _num(d, "kCGWindowOwnerPID") not in OURS and (n := _num(d, "kCGWindowNumber")):
+            n = _num(d, "kCGWindowNumber")
+            if n and _str(d, "kCGWindowOwnerName") not in apps and _num(d, "kCGWindowOwnerPID") not in OURS and (not only or n in only):
                 _cf.CFArrayAppendValue(ids, n)
         img = fn(_cg.CGDisplayBounds(_cg.CGMainDisplayID()), ids, 8)
         return Shot(img) if img else None

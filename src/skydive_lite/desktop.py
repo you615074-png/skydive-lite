@@ -250,6 +250,8 @@ class Desktop:
     protect: set[str] = PROTECTED_APPS
     hidden: frozenset[str] = frozenset(SENSITIVE_APPS | {"Skydive Lite"})     # never in a picture of the whole screen
     overlay: Any = None
+    user_idle: Callable[[], float] | None = None        # seconds since the user last touched keyboard or mouse
+    _working = False                            # a task is under way
     halt: Callable[[], bool] | None = None      # has the user called a stop? asked while typing long texts
     eyes: Eyes | None = None
     _worked: ClassVar[dict[int, float]] = {}    # apps this session operates: process id -> when it last did
@@ -339,11 +341,12 @@ class Desktop:
                 pass
             self._cursor_hidden = True
 
-    def screenshot(self, region_pts: dict[str, float] | None = None) -> Frame:
-        """Capture the screen; if region_pts (window bounds in points) is given, crop to it."""
+    def screenshot(self, region_pts: dict[str, float] | None = None, wins: list[int] | None = None) -> Frame:
+        """Capture the screen; if region_pts (window bounds in points) is given, crop to it, and show only `wins`:
+        what covers them may be anything."""
         if self.native and native.capture_available():
             self._hide_agent_cursor()
-            shot = native.capture(self.hidden)
+            shot = native.capture(self.hidden, wins)
             if shot is not None:
                 if self._shot is not None:
                     self._shot.close()
@@ -361,6 +364,11 @@ class Desktop:
         if not seen:
             raise DriverError("读不到窗口列表，不知道画面里有没有受保护的应用，所以没有截图。")
         for w in seen:
+            if wins and w.get("window_id") in wins:
+                wins = None                            # reached our window: the rest lies behind it
+            if wins and w.get("app_name") not in SKIP_APPS and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60 \
+                    and w.get("alpha", 1.0) > 0.05 and _overlap(w["bounds"], region_pts):
+                raise DriverError(f"「{w['app_name']}」的窗口挡在前面，没有截图。请先把它移开。")
             if w.get("app_name") in self.hidden and w.get("alpha", 1.0) > 0.05 and _overlap(w["bounds"], region_pts):
                 raise DriverError(f"「{w['app_name']}」的窗口也在画面里，它受保护，所以没有截图。请先把它最小化。")
         png, cw, ch = self._capture()
@@ -444,11 +452,14 @@ class Desktop:
             mine = [w for w in normal if w.get("pid") == pid]
             if normal and mine and normal[0] is not mine[0] and any(h in normal[0]["app_name"] for h in PANEL_HINTS):
                 return normal[0]         # e.g. a sandboxed app's Save panel, owned by a helper process
-            if mine:
+            stranger = self._working and bool(mine) and not self._invited(pid)
+            if mine and not stranger:
                 return mine[0]
             # the user went back to their chat/terminal: stay with the app we were working in
             if (busy := [w for w in normal if self._ours(w.get("pid"))]):
                 return {**busy[0], "_not_front": True}
+            if stranger:
+                return {**mine[0], "_stranger": True}
             if normal:
                 # front app has no window (e.g. TextEdit after closing its last document): what the user sees is
                 # the topmost window of some other app, so show that instead of the whole screen
@@ -465,6 +476,29 @@ class Desktop:
         """Have we been working in this app just now? Then it stays in view while the user is in another one. Not for
         long: by the next request the window may show something that is none of our business."""
         return pid is not None and time.monotonic() - self._worked.get(pid, -1e9) < 300
+
+    def begin(self) -> None:
+        """A task starts: it is about the app the user is in, or about apps it opens itself. Not about whatever comes to
+        the front meanwhile, because the user reads their messages or because a window was closed."""
+        self._working = True
+        if self.eyes is not None and self.eyes.user_stopped:
+            return
+        pid, app = front_app()
+        if pid and app not in self.protect:
+            self._worked[pid] = time.monotonic()
+
+    def finish(self) -> None:
+        self._working = False
+
+    def _invited(self, pid: int | None) -> bool:
+        if self._ours(pid):
+            return True
+        since = time.monotonic() - self._acted_at
+        theirs = self.user_idle is not None and self.user_idle() < since
+        if since < 5 and not theirs and any(w.get("layer") == 0 and self._ours(w.get("pid")) for w in native.windows_front_to_back()):
+            self._worked[pid] = time.monotonic()            # type: ignore[index]    # our last action opened it (a link, "open with")
+            return True
+        return False
 
     def _with_popups(self, win: dict[str, Any], pid: int | None) -> dict[str, float]:
         """Window bounds grown to include the same app's open menus, popovers and floating panels,
@@ -546,7 +580,7 @@ class Desktop:
         if frame is None:
             if self.eyes is not None and self.eyes.user_stopped:       # just now, while we were looking
                 raise SharingStopped(STOPPED)
-            frame = self._behind_frame(win) if behind else self.screenshot(region)      # type: ignore[arg-type]
+            frame = self._behind_frame(win) if behind else self.screenshot(region, wins)      # type: ignore[arg-type]
         moved = self._last_key is None or changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         patient, self._patient = self._patient, False
         stale, in_process = False, behind or self._shot is not None
@@ -565,7 +599,7 @@ class Desktop:
             t_end, quiet = time.time() + budget, 0
             while time.time() < t_end and quiet < need:
                 time.sleep(interval)
-                again = self._behind_frame(win) if behind else self.screenshot(region)   # type: ignore[arg-type]
+                again = self._behind_frame(win) if behind else self.screenshot(region, wins)   # type: ignore[arg-type]
                 quiet = quiet + 1 if changed_pixels(again.thumb, frame.thumb) < tol else 0
                 frame = again
                 stale = stale or quiet == 0
@@ -594,8 +628,8 @@ class Desktop:
         if acted and not changed:                  # may be a change too small for the thumbnail: let the model look
             changed = True
             note = (note + " " if note else "") + "（截图和上一步几乎一样；如果有变化也很小，比如图标变了颜色，请仔细看截图。）"
-        if win is not None and win.get("_not_front") and app in self.protect:
-            note = (note + " " if note else "") + (f"（前台是用户自己正在用的「{app}」，它受保护、不会被截图或操作。"
+        if win is not None and win.get("_not_front") and (app in self.protect or self._ours(win.get("pid"))):
+            note = (note + " " if note else "") + (f"（前台是用户自己正在用的「{app}」，不会被截图或操作。"
                                                    f"截图是它后面最上层的窗口，属于「{win.get('app_name')}」；"
                                                    + ("你正在后台操作它：按钮、菜单、链接用编号点击即可，不会打扰用户；"
                                                       "需要输入文字或按键时才用 open_app 切过去。）"
@@ -615,7 +649,8 @@ class Desktop:
         obs.in_front = not (win or {}).get("_not_front")
         obs.menus, self._menus = self._menus, []
         # in view only because nothing of the front app is: the window of whoever happens to be behind it
-        if self.view == "window" and only is None and (win is None or win.get("_not_front")) and not self._ours(obs.pid):
+        if self.view == "window" and only is None and (win is None or win.get("_not_front") or win.get("_stranger")) \
+                and not self._ours(obs.pid):
             obs.uninvited = True
             obs.others = list(dict.fromkeys(
                 w["app_name"] for w in native.windows_front_to_back() if w.get("layer") == 0 and w["bounds"]["width"] >= 80
@@ -808,6 +843,9 @@ class Desktop:
                 return {"ok": False, "error": f"那个位置现在被「{name}」的窗口挡住了，没有点。请看新截图再决定"}
         if a.kind in ("key", "type", "scroll") and not pts:
             pid, app = front_app()
+            if a.kind != "scroll" and self._working and not obs.in_front:
+                return {"ok": False, "error": f"前台是用户自己正在用的「{app}」，按键和输入不会发出。"
+                                             "请先用 open_app 切到要操作的应用。"}
             if a.kind != "scroll" and self._front_pid and pid and pid != self._front_pid:
                 return {"ok": False, "error": f"前台刚切换成了「{app}」，没有输入。请看新截图再决定"}
             if app in self.protect:
@@ -910,8 +948,10 @@ class Desktop:
         self._pressed = key
         return {"ok": True, "target": desc, "via": "press"}
 
-    def _typed_otherwise(self, text: str) -> str | None:
-        """What the text field holds instead of the text just typed; None: it is there, or the app does not say."""
+    def _typed_otherwise(self, text: str, patient: bool = False) -> str | None:
+        """What the text field holds instead of the text just typed; None: it is there, or the app does not say.
+        patient: an empty field may still be waiting for the input method, which delivers the text on its own time. Return
+        would overtake it and send nothing."""
         def plain(s: str) -> str:
             return "".join(c for c in s.lower() if c.isalnum())
         want = plain(text[-200:])
@@ -922,7 +962,7 @@ class Desktop:
             while time.monotonic() < end:                   # fields of web pages report it a moment later
                 f = self.eyes.focused()
                 value = f.get("value") or ""
-                if f.get("role") not in TEXT_ROLES or not value or want in plain(value):
+                if f.get("role") not in TEXT_ROLES or (not value and not patient) or want in plain(value):
                     return None
                 time.sleep(0.05)
         return value[-60:] or None
@@ -1068,7 +1108,7 @@ class Desktop:
                                                        "delivery_mode": "foreground", "session": s}))
             if not r["ok"]:
                 return {**r, "target": desc}
-            if (other := self._typed_otherwise(a.text or "")) is not None:
+            if (other := self._typed_otherwise(a.text or "", a.submit)) is not None:
                 if a.submit:
                     return {"ok": False, "target": desc, "error": f"输入后框里是“{other}”，和要输入的不一样，所以没有按回车"}
                 r["note"] = f"注意：输入后框里是“{other}”，和要输入的不一样"

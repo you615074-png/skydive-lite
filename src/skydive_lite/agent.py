@@ -12,11 +12,11 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .codec import LINE_PROTOCOL_HELP, TOOL_SPECS, DecodeError, coord_sentence, decode_text, decode_tool_call
-from .coords import OutOfBounds
+from .coords import OutOfBounds, raw_to_capture
 from .guard import aimed_at, detect_blocker, judge, redact
-from .intent import is_stop, yes_or_no
+from .intent import APP_NAMES, is_stop, yes_or_no
 from .providers import ChatResult, ProviderError, StreamAborted, image_part
-from .types import Action, Capabilities, NeedsUser, Observation, Usage
+from .types import Action, Capabilities, NeedsUser, Observation, Target, Usage
 
 RUNS_DIR = os.path.expanduser("~/.local/state/skydive-lite/runs")
 
@@ -83,7 +83,7 @@ def system_prompt(caps: Capabilities, use_tools: bool, w: int, h: int, max_actio
    遇到系统权限弹窗（“允许/不允许”）、验证码或人机验证、需要输入密码、付款或提交订单时，不要自己处理，立即调用 fail 说明需要用户本人操作。
    发送、删除、发布、清空这类收不回的动作照常输出，程序会先问用户同不同意，不用你自己再问；但要在说明里写清楚它的后果，例如“点确定，永久删除这段聊天”。用户不同意就不要换别的办法去做。
    只有用户才知道的信息（发给谁、要哪一个）缺了才用 ask_user 提问。任务里要的东西画面上确实没有、也没有入口时，直接 fail 说明，不要反复找。
-   用户只说点某一个东西、而画面上没有它时：能滚动就滚动看看，还是没有就 fail 说没有；不要去点帮助、设置、开关之类不相干的按钮碰运气。
+   画面上没有任务要的那样东西时（比如货架上没有这种水果）：能滚动就滚动看一次，还没有就直接 fail 说没有。不要去点帮助、购物袋、设置、开关、菜单栏碰运气，那会改动用户的东西。
 5. 每次给出动作前，先用一两句话写出：截图里当前的状态、任务已完成到哪一步、接下来要做什么。
 6. 任务完成后调用 done 并写明结果；确实无法完成时调用 fail 说明原因。done 要单独作为一轮输出：先执行动作、看到新截图确认结果后再 done。
 7. 程序会等界面和网页加载稳定后才给你新截图，通常不需要主动 wait；只有截图里明显还在加载（空白页、转圈、进度条）时才 wait。
@@ -118,10 +118,20 @@ def discreet(obs: Observation) -> Observation:
         return obs
     apps = "、".join(obs.others[:8])
     return dataclasses.replace(
-        obs, frame=None, elements=[], menus=[], window_title="", uninvited=False, changed=True,
-        note="（用户还没有打开要操作的应用，所以没有给你看屏幕，免得看到无关的内容。先用 open_app 打开或切到任务要用的应用，"
-             "之后就能看到它的窗口。" + (f"现在开着窗口的应用，从前到后：{apps}。如果任务说的是“这个页面”却没说是哪个应用，多半是第一个。"
+        obs, frame=None, elements=[], menus=[], window_title="", uninvited=False, blind=True, changed=True,
+        note="（现在最前面的不是任务要操作的应用，所以没有给你看屏幕，免得看到无关的内容。先用 open_app 打开或切到任务要用的应用，"
+             "之后就能看到它的窗口。" + (f"现在开着窗口的应用，从前到后：{apps}。看不出任务指哪一个时，先用 ask_user 问。"
                               if apps else "现在没有开着窗口的应用。") + "）")
+
+
+_BROWSERS = {"Safari", "Google Chrome", "Arc", "Microsoft Edge", "Firefox", "Brave Browser", "Dia"}
+
+
+def _mentioned(app: str, task: str) -> bool:
+    """Has the user said that they mean this app?"""
+    t = task.lower()
+    return app.lower() in t or any(zh in t for zh, en in APP_NAMES.items() if en == app) or \
+        app.split()[-1].lower() in t or (app in _BROWSERS and re.search(r"浏览器|网页|网站|上网|browser|website", t) is not None)
 
 
 _PRIVATE = re.compile(r"密码|口令|验证码|密钥|卡号|安全码|\b(password|passcode|pin|cvv|cvc|api key|verification code|one-time code)\b", re.IGNORECASE)
@@ -175,6 +185,14 @@ class Agent:
     def _look(self, step: int) -> Observation:
         return discreet(self.env.observe(step))
 
+    @staticmethod
+    def _same_content(a: Observation, b: Observation) -> bool:
+        """Nothing but the focus, a colour or an animation differs. (Unknown for pages without readable controls.)"""
+        def words(o: Observation) -> list[tuple[str, str, str | None]]:
+            return [(e.role, e.label, e.value) for e in o.elements]
+        return bool(a.elements) and a.window_title == b.window_title and words(a) == words(b) and \
+            [round(e.frame[1]) for e in a.elements] == [round(e.frame[1]) for e in b.elements]
+
     def _blocker(self, obs: Observation) -> str:
         why = detect_blocker(obs) if self.cfg.guard else ""
         return "" if why and why == self.waived else why
@@ -224,7 +242,11 @@ class Agent:
         no_action_streak = 0
         fail_streak: dict[str, int] = {}
         seen: dict[tuple[str, str], int] = {}     # (screen state, action batch) -> times tried
-        repeat_warnings = 0
+        repeat_warnings = still = 0
+        desk = getattr(self.env, "env", self.env)
+        if hasattr(desk, "begin"):
+            desk.user_idle = self.hands.idle if self.hands is not None else None
+            desk.begin()
         try:
             obs = self._look(0)
             trace.frame(0, obs.frame.jpeg if obs.frame else b"")
@@ -391,7 +413,7 @@ class Agent:
                     status, summary = "stuck", "同一个动作连续失败 3 次：" + max(fail_streak, key=fail_streak.get)
                     self.log("STUCK: " + summary)
                     break
-                t_obs = time.time()
+                t_obs, before = time.time(), obs
                 self.env.settle(last_done)
                 obs = self._look(step)
                 if obs.frame:
@@ -405,12 +427,20 @@ class Agent:
                     prefix_lines.append("上一步执行结果：\n" + "\n".join(lines))
                 if repeat_note:
                     prefix_lines.append(repeat_note)
+                # (clicks by coordinates are on pictures: what they change is not in the list of controls)
+                counts = last_done is not None and last_done.kind != "wait" and not (last_done.target and last_done.target.is_point)
+                still = still + 1 if counts and self._same_content(before, obs) else 0
+                if still >= 4:
+                    prefix_lines.append(f"注意：已经连续 {still} 轮操作，页面上的内容都没有变化。这件事很可能在这里做不到："
+                                        "不要再换花样试了，直接 fail，说明你点了什么、没有反应。")
                 self.history.append(self._obs_message(obs, prefix="\n".join(prefix_lines)))
         except KeyboardInterrupt:
             status, summary = "interrupted", "用户中断"
         except NeedsUser as e:
             status, summary = "needs_user", str(e)
         finally:
+            if hasattr(desk, "finish"):
+                desk.finish()
             secs = time.time() - t0
             trace.write("run_end", status=status, summary=summary, steps=step, seconds=round(secs, 1),
                         usage=self.usage.__dict__)
@@ -421,6 +451,8 @@ class Agent:
     # ---------------------------------------------------------------- execution
     def _grade(self, a: Action, obs: Observation, intent: str = "") -> tuple[str, str]:
         """(ok | ask | deny, why). Every action the model decides on goes through here."""
+        if a.kind == "open_app" and obs.blind and (a.text or "") in obs.others and not _mentioned(a.text or "", self.cfg.task if self.cfg.own_words else ""):
+            return "ask", f"你没有说用哪个应用。要看你开着的「{a.text}」窗口（截图会发给模型）"
         now = under(a, obs, self.caps) if (under := getattr(self.env, "under", None)) is not None else []
         v = judge(a, obs, self.caps, self.cfg.task if self.cfg.own_words else "", _plan(intent), now)
         if v.level == "ok" and self.cfg.confirm_all and a.kind not in ("wait", "point", "ask_user", "done", "fail"):
@@ -578,13 +610,23 @@ class Agent:
         h.update(obs.app.encode())
         return h.hexdigest()[:16]
 
+    @staticmethod
+    def _crowded(t: Target, obs: Observation, caps: Capabilities) -> bool:
+        """Many little texts around the point (a seating plan, a calendar): a few pixels off is the neighbour."""
+        try:
+            x, y = raw_to_capture(t.x, t.y, caps, obs.frame)            # type: ignore[arg-type]
+        except OutOfBounds:
+            return False
+        near = 60 * obs.frame.capture_w / max(1, obs.frame.model_w)     # type: ignore[union-attr]
+        return sum(e.role == "AXPictureText" and abs(e.center[0] - x) < near and abs(e.center[1] - y) < near for e in obs.elements) >= 4
+
     def _refine_wanted(self, a: Action, obs: Observation) -> bool:
         if a.kind not in ("click", "double_click", "right_click", "type") or a.target is None or not a.target.is_point:
             return False
         if not self.caps.vision or not obs.frame or not hasattr(self.env, "zoom"):
             return False
         mode = self.cfg.refine
-        return mode == "on" or (mode == "auto" and (obs.frame.region == "screen" or a.small))
+        return mode == "on" or (mode == "auto" and (obs.frame.region == "screen" or a.small or self._crowded(a.target, obs, self.caps)))
 
     def _maybe_refine(self, a: Action, obs: Observation, intent: str, trace: Trace, step: int
                       ) -> tuple[Action, Observation, str]:

@@ -2313,7 +2313,7 @@ def test_a_window_nobody_mentioned_does_not_leave_the_computer(tmp_path, monkeyp
     monkeypatch.setattr(dk, "front_app", lambda: (10, "Claude"))
     d = dk.Desktop(dk.CuaDriver(), with_elements=False)
     monkeypatch.setattr(d, "_behind_frame", lambda w: frame())
-    monkeypatch.setattr(d, "screenshot", lambda region=None: frame())
+    monkeypatch.setattr(d, "screenshot", lambda region=None, wins=None: frame())
     obs = d.observe(0)
     assert obs.uninvited and obs.frame is not None and obs.others == ["Chrome", "Notes"]      # fine for on-device use
     brain = ScriptBrain([ChatResult("", [_tc("fail", {"reason": "x"}, 1)], Usage(), 0, raw_message={})])
@@ -2326,6 +2326,72 @@ def test_a_window_nobody_mentioned_does_not_leave_the_computer(tmp_path, monkeyp
     assert d.observe(2).uninvited                                        # another request, much later
     monkeypatch.setattr(dk, "front_app", lambda: (20, "Chrome"))
     assert not d.observe(3).uninvited
+
+
+def test_the_model_may_not_open_a_private_window_on_a_guess(tmp_path):
+    from skydive_lite.agent import Trace, discreet
+    env, asked = FakeEnv(), []
+    o = discreet(dataclasses.replace(_scene(), uninvited=True, others=["Google Chrome", "Notes"]))
+    assert o.blind and o.frame is None and o.elements == []
+
+    def tries(task, app, **cfg):
+        ag = Agent(None, env, Capabilities(), RunConfig(task=task, trace_dir=str(tmp_path), **cfg), log=lambda s: None)
+        ag.ask = lambda q: asked.append(q) or "不要"
+        asked.clear()
+        ag._execute(Action("open_app", text=app), o, "", Trace(ag.cfg), 1)
+        return len(asked)
+    assert tries("奶茶那张券能用吗", "Google Chrome") == 1 and "Google Chrome" in asked[0]
+    assert tries("在 Chrome 里搜一下", "Google Chrome") == 0 and tries("打开浏览器查天气", "Google Chrome") == 0
+    assert tries("看看备忘录里写了什么", "Notes") == 0
+    assert tries("算一下 3 加 4", "Calculator") == 0                    # not open yet: nothing of the user's to see
+    assert tries("用 Notes 记一下", "Notes", own_words=False) == 1       # said by another program, not by the user
+
+
+def test_a_task_does_not_follow_the_user_into_other_apps(monkeypatch):
+    from skydive_lite import desktop as dk
+    front = [(20, "Safari")]
+    wins = [{"window_id": 1, "pid": 30, "app_name": "WeChat", "layer": 0, "bounds": _b(0, 0, 800, 600)},
+            {"window_id": 2, "pid": 20, "app_name": "Safari", "layer": 0, "bounds": _b(0, 0, 800, 600)}]
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: wins)
+    monkeypatch.setattr(dk, "front_app", lambda: front[0])
+    d = dk.Desktop(dk.CuaDriver(), with_elements=False)
+    monkeypatch.setattr(d, "_behind_frame", lambda w: frame())
+    monkeypatch.setattr(d, "screenshot", lambda region=None, w=None: frame())
+    d.user_idle = lambda: 0.5
+    d.begin()
+    d._acted_at = dk.time.monotonic() - 2
+    front[0] = (30, "WeChat")                                            # the user reads a message meanwhile
+    o = d.observe(1)
+    assert o.shown_app == "Safari" and not o.in_front and not o.uninvited and "WeChat" in o.note
+    assert "WeChat" in d._blocked(Action("type", text="x"), o, Capabilities())["error"]
+    d.user_idle = lambda: 60.0                                           # nobody was there: our click has opened it
+    assert d.observe(2).shown_app == "WeChat"
+    d._worked.pop(30)
+    wins.pop()                                                           # our window is gone, theirs comes to the front
+    o = d.observe(3)
+    assert o.uninvited and o.shown_app == "WeChat"
+    d.finish()
+    assert not d.observe(4).uninvited                                    # a new request in that app
+
+
+def test_money_is_only_spent_by_the_user():
+    def page(button, text):
+        o = _scene(label=button)
+        o.elements.append(Element(2, "AXStaticText", text, None, (80, 60, 300, 20)))
+        return o
+    price = "连续包月 25 元/月，从默认账户自动扣款"
+    assert _level(CLICK1, page("立即开通", price)) == "deny" and _level(CLICK1, page("Upgrade", "$20 per month")) == "deny"
+    assert _level(CLICK1, page("立即开通", "蓝牙")) == "ask"
+    assert _level(CLICK1, page("购买", "¥ 36")) == "ask" and _level(CLICK1, page("确定", "将支付 25 元")) == "ask"
+    assert _level(CLICK1, page("加入购物车", "¥ 36"), plan="把芒果加入购物车，之后再购买") == "ok"
+    assert _level(CLICK1, page("了解权益", price)) == "ok"
+
+
+def test_a_crowd_of_little_texts_gets_a_closer_look():
+    o = Observation(step=0, frame=frame())
+    o.elements = [Element(i, "AXPictureText", str(i), None, (300 + 42 * (i % 5), 300 + 42 * (i // 5), 16, 12)) for i in range(20)]
+    caps = Capabilities(vision=True)
+    assert Agent._crowded(Target(x=260, y=230), o, caps) and not Agent._crowded(Target(x=900, y=600), o, caps)
 
 
 @pytest.mark.parametrize("texts,stops", [
@@ -2411,6 +2477,30 @@ def test_continue_takes_up_a_task_the_user_was_needed_for(tmp_path):
     assert [r.status for r in t.records] == ["needs_user", "done", "exit"]
 
 
+def test_return_in_a_message_field_sends(monkeypatch):
+    o = _scene("AXTextField", "消息")
+    assert _level(Action("type", target=Target(element=1), text="明天见", submit=True), o) == "ask"
+    assert _level(Action("type", target=Target(element=1), text="明天见"), o) == "ok"
+    from skydive_lite.guard import judge
+    assert judge(Action("key", text="return"), o, Capabilities(), now=o.elements).level == "ask"
+    assert _level(Action("type", target=Target(element=1), text="x", submit=True), _scene("AXTextField", "搜索")) == "ok"
+
+
+def test_a_page_that_does_not_react_is_given_up(tmp_path):
+    class Dead(FakeEnv):
+        def observe(self, step):
+            o = _scene(label="查看门店")
+            o.elements.append(Element(2, "AXButton", "查看影院", None, (300, 300, 60, 30)))
+            return dataclasses.replace(o, step=step)
+    ways = [("click", {"element": 1}), ("click", {"element": 2}), ("key", {"combo": "tab"}), ("key", {"combo": "space"}),
+            ("fail", {"reason": "没有反应"})]
+    brain = ScriptBrain([ChatResult("", [_tc(n, a, i)], Usage(), 0, raw_message={}) for i, (n, a) in enumerate(ways)])
+    ag = Agent(brain, Dead(), Capabilities(tools=True), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    assert ag.run().status == "fail"
+    said = [json.dumps(m, ensure_ascii=False) for m in brain.requests[-1]]
+    assert sum("很可能在这里做不到" in m for m in said) == 1 and "连续 4 轮" in said[-1]
+
+
 def test_scrolling_needs_no_model():
     from skydive_lite.intent import quick_action
     for said, way, n in (("往下翻", "down", 8), ("向上滚一点", "up", 3), ("再往下翻一页", "down", 8), ("往右滑", "right", 8)):
@@ -2447,6 +2537,11 @@ def test_what_was_typed_is_read_back(monkeypatch):
     assert r["ok"] and "8" in r["note"]
     r = d.act(Action("type", text="86+58", submit=True), obs, caps)
     assert not r["ok"] and did == []                                     # Return is not pressed on something else
+    page.focus["value"] = ""                                             # the input method takes its time
+    late = iter([{"role": "AXTextField", "value": ""}] * 2 + [{"role": "AXTextField", "value": "86+58"}] * 9)
+    monkeypatch.setattr(page, "focused", lambda: next(late))
+    assert d.act(Action("type", text="86+58", submit=True), obs, caps)["ok"] and did == ["key"]
+    monkeypatch.setattr(page, "focused", lambda: page.focus)
     page.focus["value"] = "¥ 86 + 58"
     assert "note" not in d.act(Action("type", text="86+58"), obs, caps)
     page.focus = {"role": "AXButton", "value": "0"}

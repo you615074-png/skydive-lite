@@ -31,17 +31,23 @@ HARMLESS_APPS = {"Calculator", "计算器"}            # their "Delete" key is a
 RISKY = re.compile(
     r"删除(?!线|记录|历史)|移除|移到废纸篓|废纸篓|抹掉|清倒|清空|永久|彻底|清除(?=.{0,4}(记录|数据|聊天|缓存|历史|全部|所有))|发送(?!时间|记录)|发出"
     r"|提交(?!记录|历史|时间)|发布(?!会|时间|日期|者|于|说明|记录)|付款(?!方式|记录|码)|支付(?!宝|方式|记录|成功)|购买(?!记录|须知|说明)|下单(?!时间)|结账|转账(?!记录)"
-    r"|发货|续费|订阅|退款|取消订单|解散|退出登录|退群|退出群|注销|关机|重启|重新启动"
+    r"|发货|续费|订阅|开通|充值|打赏|抢购|退款|取消订单|解散|退出登录|退群|退出群|注销|关机|重启|重新启动"
     r"|分区|不保存|不存储|放弃|格式化|卸载|还原|重置|拨打|呼叫|拉黑|举报|退订|授权|允许|安装(?!说明|指南|教程|包|位置|步骤)"
     r"|\b(delete|remove|erase|trash|send|submit|publish|post|pay|buy|purchase|order(?! (history|by|status|details|number|id)\b)"
     r"|checkout|transfer|sign ?out|log ?out|shut ?down|restart|don.?t save|discard|format|uninstall|restore|reset|revert|call"
-    r"|block|report|(un)?subscribe|refund|renew|deploy|disband|allow|authorize|empty|partition|quit|install(?!ation| guide))\b",
+    r"|block|report|(un)?subscribe|refund|renew|upgrade|donate|top ?up|start (your |my )?(free )?trial|deploy|disband|allow|authorize|empty|partition|quit|install(?!ation| guide))\b",
     re.IGNORECASE)
 # Buttons that only say yes: what they do is written next to them, or in what the model says it is doing.
 _YES = re.compile(r"(确定|确认|是|是的|好|好的|继续|完成|同意|我知道了|ok|okay|yes|confirm|continue|done|proceed|agree|got it)[!！。.]?", re.IGNORECASE)
 _NO_WAY_BACK = re.compile(r"无法(撤销|恢复|找回|撤回)|不(可|能)(撤销|恢复|找回|撤回)|永久|彻底|can(no|.?)t be undone|cannot undo|permanent", re.IGNORECASE)
 # The last step of a payment: never pressed, whoever says yes.
 _PAY = re.compile(r"(确认|立即|去)(支付|付款)|支付密码|提交订单|确认下单|\b(pay now|(confirm|complete)( and)? (pay(ment)?|purchase)|place (your )?order)\b", re.IGNORECASE)
+# Fields whose text goes to other people as soon as Return is pressed.
+_SAYS = re.compile(r"消息|信息|回复|评论|留言|说点什么|发言|聊天|\b(message|reply|comment|chat|tweet)\b", re.IGNORECASE)
+# Money next to a button: what it costs belongs into the question.
+_MONEY = re.compile(r"[¥￥$€£]\s?\d|\d\s?(元|块钱|美元|美金|欧元|USD|CNY)|扣款|扣费|自动续费|免费试用|charged? |billed", re.IGNORECASE)
+_CHARGES = re.compile(r"开通|续费|充值|打赏|订阅|升级|加入会员|\b(subscribe|upgrade|donate|top ?up|start (your |my )?(free )?trial|get (plus|pro|premium))\b", re.IGNORECASE)
+_SPEND = re.compile(r"付款|支付|扣款|扣费|购买|下单|抢购|花钱|\b(pay(ment)?|purchase|buy|charge)\b", re.IGNORECASE)
 _CODE = re.compile(r"验证码|校验码|动态码|安全码|\b(verification code|one-time (code|password)|otp|cvv2?|cvc)\b", re.IGNORECASE)
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField", "AXWebArea"}
 _BUTTONS = {"AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton"}
@@ -151,6 +157,17 @@ def risky_control(e: Element) -> bool:
     return e.role in _BUTTONS or short
 
 
+def _price_near(e: Element, obs: Observation) -> str:
+    """The text with a sum of money in the neighbourhood of a button (its row, or a little above or below)."""
+    h = obs.frame.capture_h if obs.frame is not None else 1080
+    own = _name(e)
+    if _MONEY.search(own):
+        return own
+    near = [t for t in obs.elements if t is not e and t.role not in TEXT_ROLES and len(_name(t)) <= 80 and _MONEY.search(_name(t))
+            and abs(t.frame[1] + t.frame[3] / 2 - e.frame[1] - e.frame[3] / 2) < 0.2 * h]
+    return _name(min(near, key=lambda t: abs(t.frame[1] - e.frame[1]))) if near else ""
+
+
 def _consequence(e: Element, obs: Observation, plan: str) -> str:
     """For a button whose name does not say what it does ("➤", "确定"): the sentence that does, if it is a serious one."""
     name = _name(e).strip()
@@ -166,6 +183,7 @@ def _consequence(e: Element, obs: Observation, plan: str) -> str:
             text = _name(t)
             if t is not e and t.role not in _BUTTONS and abs(t.frame[0] + t.frame[2] / 2 - x) < 0.3 * w \
                     and -20 <= y - t.frame[1] < 0.35 * h and (_NO_WAY_BACK.search(text) or
+                                                              _MONEY.search(text) or
                                                               len(text) <= 60 and RISKY.search(text) and re.search(r"[?？吗]", text)):
                 return text
     return ""
@@ -225,7 +243,7 @@ def judge(a: Action, obs: Observation, caps: Capabilities, task: str = "", plan:
         combo = _combo(text)
         if combo in RISKY_KEYS:
             return Verdict("ask", f"要在{where}按 {combo}")
-        if combo == "return" and app in CHAT_APPS:
+        if combo in ("return", "enter") and (app in CHAT_APPS or any(x.role in TEXT_ROLES and _SAYS.search(_name(x)) for x in now)):
             return Verdict("ask", f"要在{where}按回车发出消息")
         if combo in ("return", "enter", "space"):           # they press the button that has the focus
             planned = [m[0].lower() for m in RISKY.finditer(plan)]
@@ -237,13 +255,20 @@ def judge(a: Action, obs: Observation, caps: Capabilities, task: str = "", plan:
     name = _name(e) if e is not None else ""
     if any(_PAY.search(_name(x)) and x.role not in TEXT_ROLES and len(_name(x)) <= 24 for x in hits):
         return Verdict("deny", "这是付款的最后一步，只能由用户本人点。请调用 fail，说明已经准备好、等用户自己付款")
+    on = next((x for x in hits if x.role not in TEXT_ROLES), None)
+    cost = _price_near(on, obs) if on is not None else ""
+    if cost and _CHARGES.search(_name(on)):                    # type: ignore[arg-type]    # one press and the money is gone
+        return Verdict("deny", f"这个按钮会花用户的钱（旁边写着：{cost[:50]}），只能由用户本人点。请调用 fail，说明要花多少钱、等用户自己点")
+    if cost and (_SPEND.search(_name(on)) or re.search(r"付款|支付|扣款|扣费|\bpay(ment)?\b", plan, re.IGNORECASE)):     # type: ignore[arg-type]
+        return Verdict("ask", f"要点{where}里的“{_name(on)[:30]}”（旁边写着：{cost[:50]}）")       # type: ignore[arg-type]
     if risky:
         return Verdict("ask", f"要点{where}里的“{risky[:40]}”")
     if app in SETTINGS_APPS and _LOCKS.search(obs.window_title or "") and a.target is not None \
             and (e is None or e.role in _SWITCHES):
         return Verdict("ask", f"要改{where}里的“{name[:40] or '一个开关'}”")
     if a.kind == "type":
-        return Verdict("ask", f"要在{where}发出：“{text[:80]}”") if a.submit and app in CHAT_APPS else OK
+        field = [x for x in (e, *now) if x is not None and x.role in TEXT_ROLES and _SAYS.search(_name(x))]
+        return Verdict("ask", f"要在{where}发出：“{text[:80]}”") if a.submit and (app in CHAT_APPS or field) else OK
     if not name and not any(_name(x) for x in now):
         return Verdict("ask", f"要点{where}里一个没有名字的按钮") if RISKY.search(plan) else OK
     for x in hits:
