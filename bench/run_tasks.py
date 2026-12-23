@@ -59,7 +59,9 @@ class OneWindow:
 
     def act(self, a, obs, caps):
         if a.kind == "open_app":
-            return {"ok": True, "target": "已经打开"}
+            if a.text.lower() in (obs.app or "").lower() or a.text in (obs.window_title or ""):
+                return {"ok": True, "target": "已经打开"}
+            return {"ok": False, "error": "打不开：现在只能用当前这个窗口"}
         if a.kind == "wait":
             return self.desk.act(a, obs, caps)
         if a.kind != "click" or not a.target.is_element:
