@@ -978,14 +978,15 @@ class Desktop:
         except HelperError as e:
             return {"ok": False, "error": f"选了菜单，但没有得到确认（{e}），请看新截图确认结果"}
         what = r.get("result")
+        behind = "" if r.get("front", True) else "这个应用不在最前面，菜单可能没有更新，可以先用 open_app 切过去。"
         if what in ("done", "unsure"):
             return {"ok": True, "target": f"菜单 {' > '.join(steps)}"}
         if what == "disabled":
-            return {"ok": False, "error": f"菜单项“{steps[-1]}”现在是灰的，用不了（可能要先选中内容）"}
+            return {"ok": False, "error": f"菜单项“{steps[-1]}”现在是灰的，用不了（可能要先选中内容）。{behind}"}
         if what == "missing":
             at, items = r.get("at", 0), "、".join(r.get("items", [])[:40])
             under = f"“{' > '.join(steps[:at])}”里" if at else "菜单栏里"
-            return {"ok": False, "error": (f"{under}没有“{steps[at]}”。" if at < len(steps) else "要选到具体的一项。") + f"{under}有：{items}"}
+            return {"ok": False, "error": (f"{under}没有“{steps[at]}”。" if at < len(steps) else "要选到具体的一项。") + f"{under}有：{items or '（空的）'}。{behind}"}
         return {"ok": False, "error": "这一项选不了，请改用快捷键"}
 
     def act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:

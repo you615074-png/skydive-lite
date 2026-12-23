@@ -315,31 +315,44 @@ func menuBar(_ app: AXUIElement) -> [AXUIElement] {
     guard let bar = one(app, "AXMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return [] }
     return Array((one(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? []).dropFirst())
 }
-/// Choose an item of the menu bar by its path. The menu does not have to be open for that, nor the app in front.
+/// Choose an item of the menu bar by its path. The menu does not have to be open for that. But apps bring their items up
+/// to date ("Make Plain Text" / "Make Rich Text", greyed out or not) only when a menu opens: before saying no, open it.
 func menu(_ id: Int, pid: pid_t, path: [String]) {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 1.0)
+    let front = NSRunningApplication(processIdentifier: pid)?.isActive == true
     func plain(_ s: String) -> String { s.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…:：")) }
-    var here = menuBar(app), found: AXUIElement?
-    for (n, want) in path.enumerated() {
-        let names = here.map { text(one($0, "AXTitle")) }, w = plain(want)
-        var hits = names.indices.filter { plain(names[$0]) == w }
-        if hits.isEmpty, !w.isEmpty { hits = names.indices.filter { plain(names[$0]).hasPrefix(w) } }
-        guard let i = hits.first, hits.count == 1 || plain(names[i]) == w else {
-            return reply(id, ["result": "missing", "at": n, "items": names.filter { !$0.isEmpty }])
+    func inside(_ e: AXUIElement) -> [AXUIElement] { (one(e, "AXChildren") as? [AXUIElement] ?? []).flatMap { one($0, "AXChildren") as? [AXUIElement] ?? [] } }
+    func names(_ l: [AXUIElement]) -> [String] { l.map { text(one($0, "AXTitle")) } }
+    func find() -> (item: AXUIElement?, no: [String: Any]) {
+        var here = menuBar(app), found: AXUIElement?
+        for (n, want) in path.enumerated() {
+            let all = names(here), w = plain(want)
+            var hits = all.indices.filter { plain(all[$0]) == w }
+            if hits.isEmpty, !w.isEmpty { hits = all.indices.filter { plain(all[$0]).hasPrefix(w) } }
+            guard let i = hits.first, hits.count == 1 || plain(all[i]) == w else { return (nil, ["result": "missing", "at": n, "items": all.filter { !$0.isEmpty }]) }
+            found = here[i]
+            here = inside(here[i])
         }
-        found = here[i]
-        if n < path.count - 1 {
-            here = (one(here[i], "AXChildren") as? [AXUIElement] ?? []).flatMap { one($0, "AXChildren") as? [AXUIElement] ?? [] }
-        }
+        guard let item = found else { return (nil, ["result": "missing", "at": 0, "items": names(here)]) }
+        if !here.isEmpty { return (nil, ["result": "missing", "at": path.count, "items": names(here).filter { !$0.isEmpty }]) }     // a menu, not a command
+        return (one(item, "AXEnabled") as? Bool) == false ? (nil, ["result": "disabled"]) : (item, [:])
     }
-    guard let item = found else { return reply(id, ["result": "missing", "at": 0, "items": here.map { text(one($0, "AXTitle")) }.filter { !$0.isEmpty }]) }
-    if (one(item, "AXEnabled") as? Bool) == false { return reply(id, ["result": "disabled"]) }
-    if let sub = one(item, "AXChildren") as? [AXUIElement], !sub.isEmpty {        // a submenu, not a command
-        return reply(id, ["result": "missing", "at": path.count, "items": sub.flatMap { one($0, "AXChildren") as? [AXUIElement] ?? [] }.map { text(one($0, "AXTitle")) }.filter { !$0.isEmpty }])
+    var r = find(), opened: AXUIElement?
+    if r.item == nil, front, path.count > 1, (r.no["at"] as? Int ?? 1) > 0,
+       let bar = menuBar(app).first(where: { plain(text(one($0, "AXTitle"))) == plain(path[0]) }) {
+        AXUIElementSetMessagingTimeout(bar, 0.3)                   // it answers only after the menu has closed
+        AXUIElementPerformAction(bar, kAXPressAction as CFString)
+        usleep(200_000)
+        opened = (one(bar, "AXChildren") as? [AXUIElement])?.first
+        r = find()
     }
-    let r = AXUIElementPerformAction(item, kAXPressAction as CFString)
-    reply(id, ["result": r == .success ? "done" : r == .cannotComplete ? "unsure" : "unsupported", "err": Int(r.rawValue)])
+    guard let item = r.item else {
+        if let opened { AXUIElementPerformAction(opened, kAXCancelAction as CFString) }
+        return reply(id, r.no.merging(["front": front]) { a, _ in a })
+    }
+    let e = AXUIElementPerformAction(item, kAXPressAction as CFString)
+    reply(id, ["result": e == .success ? "done" : e == .cannotComplete ? "unsure" : "unsupported", "err": Int(e.rawValue)])
 }
 
 func listed(_ token: String) -> AXUIElement? {

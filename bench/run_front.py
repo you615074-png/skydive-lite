@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "..", "src")]
 
 from skydive_lite import native
-from skydive_lite.desktop import CuaDriver, Desktop, front_app, screen_locked
+from skydive_lite.desktop import SKIP_APPS, CuaDriver, Desktop, front_app, screen_locked
 from skydive_lite.helper import Eyes
 from skydive_lite.types import Action, Capabilities, Target
 
@@ -63,6 +63,12 @@ class Stage:
         assert self.win is not None
         if front_app()[0] != self.win.pid:
             raise SystemExit(f"前台不是测试窗口，而是 {front_app()[1]}，停止")
+        # a click meant for us must not press "Force Quit" in some dialog that floats above everything (it did, once)
+        for w in native.windows_front_to_back():
+            if w["pid"] == self.win.pid:
+                break
+            if 0 < w.get("layer", 0) < 25 and w["app_name"] not in SKIP_APPS and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60:
+                raise SystemExit(f"{w['app_name']} 的窗口浮在测试窗口上面，停止。请先处理它")
 
     def open(self, page: str, title: str, w: int, h: int) -> None:
         self.shut()

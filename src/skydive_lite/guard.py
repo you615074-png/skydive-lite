@@ -86,7 +86,7 @@ def detect_blocker(obs: Observation) -> str:
         return (f"屏幕上出现了 macOS 系统权限/认证弹窗（{obs.system_prompt}）。"
                 "这类弹窗必须由你本人决定，程序不会替你点击。处理完后可以重新运行任务。")
     if obs.app == "loginwindow":        # no controls can be read or pressed any more; every request would be wasted
-        return "屏幕已锁定。解锁后可以重新运行任务。"
+        return "屏幕已锁定，或者最前面是系统的“强制退出应用程序”窗口。这要你本人处理，之后可以重新运行任务。"
     for t in [obs.window_title or "", *(e.label or e.value or "" for e in obs.elements if e.role != "AXSecureTextField")]:
         if len(t) <= 60 and CAPTCHA.search(t):              # longer: somebody is writing about it
             return f"页面出现人机验证（“{t[:40]}”）。需要你本人完成。做完后说“继续”就行；如果是我看错了，也说“继续”。"
