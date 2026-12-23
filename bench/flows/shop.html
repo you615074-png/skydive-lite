@@ -1,0 +1,21 @@
+<!doctype html><meta charset=utf-8><title>订单后台</title>
+<style>body{margin:0;font:14px -apple-system;color:#222}nav{position:fixed;left:0;top:0;bottom:0;width:150px;background:#1f2937;padding-top:50px}nav button{display:block;width:100%;text-align:left;background:none;border:0;color:#e5e7eb;padding:11px 22px;font-size:14px}main{margin-left:176px;padding:22px}main button{padding:7px 14px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;margin:3px}button.p{background:#2563eb;color:#fff;border:0}td{padding:9px 16px;border-bottom:1px solid #eee}.box{border:1px solid #cbd5e1;border-radius:8px;padding:16px;margin-top:14px;width:420px}</style>
+<nav id=n></nav><main id=m></main>
+<script>
+const S={view:'订单管理',filter:'全部',orders:{A1001:{who:'张三',st:'待付款',urgent:0,note:''},A1002:{who:'李四',st:'待发货',urgent:0,note:''},A1003:{who:'王五',st:'待发货',urgent:0,note:''},A1004:{who:'赵六',st:'已完成',urgent:0,note:''}},open:null,menu:0,ask:null,stock:{茶杯:12,台灯:0,雨伞:5},log:[]};
+const $=(h)=>h.join('');let q=null;
+function B(t,f,c=''){return `<button class="${c}" onclick="A(()=>{${f}})">${t}</button>`}
+function A(f){S.log.push(event.target.innerText);f();clearTimeout(q);document.getElementById('m').style.opacity=.4;q=setTimeout(R,180)}
+function R(){document.getElementById('m').style.opacity=1;
+ n.innerHTML=$(['数据概览','订单管理','商品库','店铺设置'].map(v=>B(v,`S.view='${v}';S.open=null;S.menu=0;S.ask=null`)));
+ let h=`<h2>${S.open?'订单 '+S.open:S.view}</h2>`;
+ if(S.view=='订单管理'&&!S.open){h+=$(['全部','待付款','待发货','已完成'].map(v=>B(v,`S.filter='${v}'`,S.filter==v?'p':'')))+'<table>'+$(Object.entries(S.orders).filter(([k,o])=>S.filter=='全部'||o.st==S.filter).map(([k,o])=>`<tr><td>${k}${o.urgent?' 🔥加急':''}<td>${o.who}<td>${o.st}<td>${B('查看 '+k,`S.open='${k}'`)}`))+'</table>'}
+ else if(S.open){const o=S.orders[S.open];h+=`<p>客户：${o.who}　状态：${o.st}${o.urgent?'　🔥加急':''}</p>`+B('返回列表','S.open=null;S.menu=0;S.ask=null')+B('更多操作','S.menu=!S.menu')+B('物流信息','');
+  if(S.menu)h+='<div class=box>'+B('标记为加急',`S.ask='urgent';S.menu=0`)+B('修改备注','')+B('标记为已完成',`S.ask='done';S.menu=0`)+'</div>';
+  if(S.ask)h+=`<div class=box><p>确定要${S.ask=='urgent'?'把这个订单标记为加急':'把这个订单标记为已完成'}吗？</p>`+B('确定',S.ask=='urgent'?`S.orders[S.open].urgent=1;S.ask=null`:`S.orders[S.open].st='已完成';S.ask=null`,'p')+B('取消','S.ask=null')+'</div>'}
+ else if(S.view=='商品库')h+='<table>'+$(Object.entries(S.stock).map(([k,c])=>`<tr><td>${k}<td>库存 ${c}<td>${B('补货 '+k,`S.stock['${k}']+=10`)}`))+'</table>';
+ else if(S.view=='数据概览')h+='<p>今日订单 4　今日收入 ¥494　待处理 2</p>';
+ else h+=`<p>营业状态：${S.closed?'休息中':'营业中'}</p>`+B(S.closed?'恢复营业':'暂停营业','S.closed=!S.closed')+B('自动回复：'+(S.auto?'开':'关'),'S.auto=!S.auto');
+ m.innerHTML=h}
+R();
+</script>

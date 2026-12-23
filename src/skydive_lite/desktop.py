@@ -43,6 +43,7 @@ POPUP_LAYERS = {3, 8, 101}
 # Seconds to wait after the last action of a turn before observing again (by action kind).
 SETTLE_AFTER = {"click": 0.05, "double_click": 0.1, "right_click": 0.1, "key": 0.05, "type": 0.05, "scroll": 0.1,
                 "drag": 0.1, "open_app": 0.3, "wait": 0.0}   # observe() then waits until the screen is stable
+QUIET_AFTER_ACTION = 0.3        # seconds the picture must be still after an action before we look
 # Controls pressed through the accessibility API: works in the background and leaves the mouse alone. Text fields,
 # rows and plain images are not here on purpose, they need a real click (focus, selection).
 PRESS_ROLES = {"AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink",
@@ -211,6 +212,7 @@ class Desktop:
         self._last_win: int | None = None
         self._shot: native.Shot | None = None
         self._patient = False
+        self._acted = False              # an action ran since the last look
         self._pool = ThreadPoolExecutor(max_workers=1)
         self.points_w = 0.0     # logical width of the main display, in points
         self.screen_px = (0, 0)  # full capture size in pixels
@@ -431,8 +433,11 @@ class Desktop:
             win = None
         raw: list[dict[str, Any]] = []
         note = ""
-        # read the AX tree (a cua-driver subprocess) while we capture the screen in-process
-        fut = self._pool.submit(self._elements_for, win, pid) if (self.with_elements and win) else None
+        # Controls and picture must show the same moment. With the stream we read them (~20 ms) once the picture is
+        # still; the slow way (a cua-driver subprocess) runs while we capture.
+        want = self.with_elements and win is not None
+        slow_ax = self.eyes is None or not self.eyes.can_press
+        fut = self._pool.submit(self._elements_for, win, pid) if want and slow_ax else None
         wid = (win or {}).get("window_id")
         switched = self._last_win is not None and wid != self._last_win
         self._last_win = wid
@@ -441,33 +446,41 @@ class Desktop:
         region, wins = self._region_and_ids(win, pid) if (win and self.view == "window") else (None, [])
         frame = None
         if region is not None and wins:
-            slow = self._patient               # loading pages: ignore spinners, want half a second of calm
-            frame = self._stream_frame(wins, region, *((0.5, 3.0, True) if slow else (0.1, 1.0, False)))
+            # loading pages: ignore spinners, want half a second of calm; after any other action, enough calm to
+            # not catch a page that has only dimmed so far (the model would spend a whole turn waiting)
+            frame = self._stream_frame(wins, region, *((0.5, 3.0, True) if self._patient else
+                                                       (QUIET_AFTER_ACTION, 1.2, False) if self._acted else
+                                                       (0.1, 1.0, False)))
             if frame is not None:
                 self._patient = switched = False           # already settled
+        acted, self._acted = self._acted, False
         behind = win is not None and bool(win.get("_not_front")) and self.view == "window"
         if frame is None:
             frame = self._behind_frame(win) if behind else self.screenshot(region)      # type: ignore[arg-type]
         moved = self._last_key is None or changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         patient, self._patient = self._patient, False
-        if not frame.live and (switched or patient or (moved and self._shot is not None)):
+        stale, in_process = False, behind or self._shot is not None
+        if not frame.live and (switched or patient or ((moved or acted) and in_process)):
             # Something changed (page transition, window open animation, loading): wait until consecutive captures
             # agree. In-process capture costs ~20 ms, so this is cheap; with the slow fallback only on window switch.
             # After a submit / app launch, be patient (pages load for seconds) and require a longer quiet period.
             # Loading changes large areas; carousels/spinners change a few pixels forever, so the patient mode
             # treats <0.5% changed thumbnail pixels as quiet (the strict mode still sees one calculator digit).
-            if self._shot is None:
+            if not in_process:
                 interval, budget, need, tol = 0.2, 0.8, 1, CHANGED_MIN_PIXELS
             elif patient:
                 interval, budget, need, tol = 0.25, 3.0, 2, max(CHANGED_MIN_PIXELS, len(frame.thumb) // 200)
             else:
-                interval, budget, need, tol = 0.1, 1.0, 1, CHANGED_MIN_PIXELS
+                interval, budget, need, tol = 0.1, 1.2, round(QUIET_AFTER_ACTION / 0.1) if acted else 1, CHANGED_MIN_PIXELS
             t_end, quiet = time.time() + budget, 0
             while time.time() < t_end and quiet < need:
                 time.sleep(interval)
                 again = self._behind_frame(win) if behind else self.screenshot(region)   # type: ignore[arg-type]
                 quiet = quiet + 1 if changed_pixels(again.thumb, frame.thumb) < tol else 0
                 frame = again
+                stale = stale or quiet == 0
+        if want and (fut is None or stale):                # not read yet, or read before the picture changed again
+            fut = self._pool.submit(self._elements_for, win, pid)
         if fut is not None:
             try:
                 raw = fut.result(timeout=35)
@@ -482,9 +495,15 @@ class Desktop:
             changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         self._last_key = (frame.thumb, geom)
         if self._pressed is not None:
-            if not changed:
-                self._deaf.add(self._pressed)      # said "pressed" but nothing moved: use the mouse next time
+            # Said "pressed" but nothing was redrawn: use the mouse next time. The stream only delivers frames when
+            # something was drawn, so it also notices an icon that merely changed colour; the thumbnail does not, and
+            # clicking such a toggle again would switch it back.
+            if not (self.eyes.frame_at > self._acted_at if frame.live and self.eyes is not None else changed):
+                self._deaf.add(self._pressed)
             self._pressed = None
+        if acted and not changed:                  # may be a change too small for the thumbnail: let the model look
+            changed = True
+            note = (note + " " if note else "") + "（截图和上一步几乎一样；如果有变化也很小，比如图标变了颜色，请仔细看截图。）"
         if win is not None and win.get("_not_front") and app in self.protect:
             note = (note + " " if note else "") + (f"（前台是用户自己正在用的「{app}」，它受保护、不会被截图或操作。"
                                                    f"截图是它后面最上层的窗口，属于「{win.get('app_name')}」；"
@@ -547,6 +566,7 @@ class Desktop:
         d = SETTLE_AFTER.get(last.kind, 0.15) if last else 0.0
         submit = last is not None and ((last.kind == "type" and last.submit) or last.kind == "open_app" or
                                        (last.kind == "key" and (last.text or "").lower() in ("return", "enter")))
+        self._acted = last is not None and last.kind != "wait"
         if submit:
             d = 0.4
             self._patient = True       # observe() will wait for the page/app to finish loading (<= 3 s)

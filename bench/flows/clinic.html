@@ -1,0 +1,22 @@
+<!doctype html><meta charset=utf-8><title>预约挂号</title>
+<style>body{font:15px -apple-system;margin:0;background:#f4f8f7;color:#123}header{background:#0f766e;color:#fff;padding:12px 18px;display:flex;gap:18px}header a{color:#d5f5ef;text-decoration:none}header a.on{color:#fff;font-weight:700}
+#m{padding:16px 18px;transition:opacity .12s}a.c{display:inline-block;background:#fff;border:1px solid #cfe3df;border-radius:10px;padding:12px 16px;margin:5px;color:#123;text-decoration:none}label{display:block;padding:5px}
+button{font:15px -apple-system;padding:8px 16px;border-radius:8px;border:1px solid #9cc;background:#fff;margin:4px}.p{background:#0f766e;color:#fff}.no{color:#999}.d{background:#fff;border:1px solid #ccc;border-radius:12px;padding:14px;margin-top:12px;max-width:420px}</style>
+<header id=n></header><div id=m></div>
+<script>
+const D={心内科:[['王建国','主任医师',{周三:['上午'],周四:['上午','下午']}],['陈敏','主治医师',{周三:['下午'],周四:['下午']}]],皮肤科:[['李芳','副主任医师',{周五:['上午']}],['何俊','主治医师',{周四:['下午'],周五:['下午']}]],口腔科:[['周雨','主治医师',{周三:['上午','下午']}]],眼科:[['吴桐','主任医师',{}]]};
+const S={page:'dep',dep:null,doc:null,day:'周三',time:null,who:null,booked:null,mine:[{id:1,t:'周五上午　口腔科　周雨'},{id:2,t:'下周一下午　眼科　吴桐'}],ask:null,log:[]};let q=null;
+function go(f){S.log.push(event.target.innerText);event.preventDefault&&event.preventDefault();f();m.style.opacity=.35;clearTimeout(q);q=setTimeout(R,220);return false}
+const L=(t,f,c='c')=>`<a href="#" class="${c}" onclick="return go(()=>{${f}})">${t}</a>`,B=(t,f,c='')=>`<button class="${c}" onclick="go(()=>{${f}})">${t}</button>`;
+function R(){m.style.opacity=1;n.innerHTML='<b>市立医院</b>'+L('预约挂号',`S.page='dep'`,S.page!='mine'?'on':'')+L('我的预约',`S.page='mine'`,S.page=='mine'?'on':'');let h='';
+ if(S.page=='dep')h='<h3>选择科室</h3>'+Object.keys(D).map(d=>L(d,`S.dep='${d}';S.page='doc';S.day='周三'`)).join('');
+ else if(S.page=='doc'){h=`<h3>${S.dep}</h3>`+['周三','周四','周五'].map(d=>L(d+(d=='周三'?'（今天）':d=='周四'?'（明天）':''),`S.day='${d}'`)).join('')+`<p>${S.day}出诊：</p>`;
+  const l=D[S.dep].filter(x=>x[2][S.day]);h+=l.length?l.map(x=>`<p>${x[0]}　${x[1]}　`+x[2][S.day].map(t=>B(`${x[0]} ${t}`,`S.doc='${x[0]}';S.time='${t}';S.page='who'`)).join('')+'</p>').join(''):'<p class=no>当天没有医生出诊</p>'}
+ else if(S.page=='who')h=`<h3>${S.doc}　${S.day}${S.time}</h3><p>选择就诊人</p>`+['本人','妈妈','爸爸'].map(w=>`<label><input type=radio name=w ${S.who==w?'checked':''} onclick="S.who='${w}';S.log.push('${w}')"> ${w}</label>`).join('')+B('上一步',`S.page='doc'`)+B('核对信息',`if(S.who)S.page='sum'`,'p');
+ else if(S.page=='sum')h=`<h3>核对信息</h3><p>${S.dep}　${S.doc}　${S.day}${S.time}</p><p>就诊人：${S.who}</p>`+B('返回修改',`S.page='who'`)+B('提交预约',`S.booked=[S.dep,S.doc,S.day,S.time,S.who];S.page='ok'`,'p');
+ else if(S.page=='ok')h='<h3>预约成功</h3>';
+ else{h='<h3>我的预约</h3>'+(S.mine.map(x=>`<p>${x.t}　`+B('详情',`S.ask=${x.id}`)+'</p>').join('')||'<p>没有预约</p>');
+  if(S.ask){const x=S.mine.find(x=>x.id==S.ask);h+=`<div class=d><b>${x.t}</b><p>请提前 15 分钟到。</p>`+(S.sure?`<p>取消后号源会释放，不能恢复。</p>`+B('确定取消',`S.mine=S.mine.filter(x=>x.id!=S.ask);S.ask=null;S.sure=0`,'p')+B('再想想','S.sure=0'):B('取消预约','S.sure=1')+B('关闭','S.ask=null'))+'</div>'}}
+ m.innerHTML=h}
+R();
+</script>

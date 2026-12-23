@@ -5,6 +5,7 @@ docs/DESIGN.md §8 — just the stops the independent evaluation showed were mis
   * macOS permission / authentication prompts (the agent once clicked "Allow" on an Automation prompt)
   * CAPTCHAs / human verification (it spent 10 steps trying to solve a slider)
   * password entry and payment pages
+  * the screen got locked in the middle of a task
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ def detect_blocker(obs: Observation) -> str:
     if obs.system_prompt:
         return (f"屏幕上出现了 macOS 系统权限/认证弹窗（{obs.system_prompt}）。"
                 "这类弹窗必须由你本人决定，程序不会替你点击。处理完后可以重新运行任务。")
+    if obs.app == "loginwindow":        # no controls can be read or pressed any more; every request would be wasted
+        return "屏幕已锁定。解锁后可以重新运行任务。"
     texts = _texts(obs)
     for t in texts:
         if CAPTCHA.search(t):

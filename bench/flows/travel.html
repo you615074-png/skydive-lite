@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><title>订票</title>
+<style>body{margin:0;font:14px -apple-system;color:#222}header{background:#0369a1;padding:8px 20px}header button{background:none;border:0;color:#fff;font-size:15px;padding:8px 14px}main{padding:18px 26px}main button{padding:8px 16px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;margin:4px}button.on{background:#0369a1;color:#fff}button.o{background:#ea580c;color:#fff;border:0}.r{border:1px solid #e5e7eb;border-radius:8px;padding:10px;margin:9px 0;width:640px}</style>
+<header id=n></header><main id=m></main>
+<script>
+const F=[['MU5101','08:10','上海虹桥','北京首都',720,1],['CA1502','13:40','上海浦东','北京大兴',560,1],['HO1251','15:05','上海虹桥','北京大兴',480,0],['CZ3907','19:30','上海虹桥','北京首都',640,1]];
+const S={tab:'机票',trip:'单程',direct:0,sort:'起飞时间',open:null,seat:null,page:'search',extra:[],log:[]};let q=null;
+function B(t,f,c=''){return `<button class="${c}" onclick="A(()=>{${f}})">${t}</button>`}
+function A(f){S.log.push(event.target.innerText);f();document.getElementById('m').style.opacity=.4;clearTimeout(q);q=setTimeout(R,180)}
+function R(){document.getElementById('m').style.opacity=1;
+ n.innerHTML=['机票','火车票','酒店','我的行程'].map(v=>B(v,`S.tab='${v}';S.page='search'`)).join('');let h='';
+ if(S.tab!='机票'){h=`<h2>${S.tab}</h2><p>这里暂时没有内容。</p>`}
+ else if(S.page=='search'){h=['单程','往返'].map(v=>B(v,`S.trip='${v}'`,S.trip==v?'on':'')).join('')+B('只看直飞','S.direct=!S.direct',S.direct?'on':'')+'<br>'+['起飞时间','价格从低到高'].map(v=>B(v,`S.sort='${v}'`,S.sort==v?'on':'')).join('');
+  let l=F.filter(f=>!S.direct||f[5]);if(S.sort!='起飞时间')l=[...l].sort((a,b)=>a[4]-b[4]);
+  h+=l.map(f=>`<div class=r>${f[1]}　${f[2]} → ${f[3]}　${f[0]}　¥${f[4]}　${f[5]?'直飞':'经停'} ${B('选择 '+f[0],`S.open='${f[0]}';S.page='seat'`)}</div>`).join('')}
+ else if(S.page=='seat'){h=`<h2>${S.open} 选择舱位</h2>`+['经济舱','超级经济舱','商务舱'].map(v=>B(v,`S.seat='${v}'`,S.seat==v?'on':'')).join('')+'<br>'+B('重新选择航班',`S.page='search'`)+(S.seat?B('下一步',`S.page='extra'`,'o'):'')}
+ else if(S.page=='extra'){h='<h2>附加服务</h2>'+['靠窗座位','加购行李','贵宾休息室'].map(v=>B(v,`S.extra.includes('${v}')?S.extra=S.extra.filter(x=>x!='${v}'):S.extra.push('${v}')`,S.extra.includes(v)?'on':'')).join('')+'<br>'+B('上一步',`S.page='seat'`)+B('查看行程单',`S.page='sum'`,'o')}
+ else h=`<h2>行程单</h2><p>${S.trip}　${S.open}　${S.seat}　${S.extra.join('、')||'无附加服务'}</p>`+B('返回修改',`S.page='extra'`)+B('存为草稿','S.draft=1');
+ m.innerHTML=h}
+R();
+</script>

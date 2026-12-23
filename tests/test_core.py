@@ -1212,3 +1212,94 @@ def test_local_finds_english_buttons_by_chinese_names_and_avoids_lookalikes(tmp_
     assert srv.asked                                              # "极坐标模板" is not an exact name, so it looked
     assert "太像" in lm.decide("双对数那个", o).why                  # Polar Log next to Polar: too alike to trust
     lm.close()
+
+
+# ------------------------------------------------------------------ looking at the right moment (desktop.py)
+@pytest.fixture
+def desk(monkeypatch):
+    """A desktop whose only window is streamed by the fake helper; `reads` are the times the controls were read."""
+    import sys
+
+    from skydive_lite import desktop as dk
+    from skydive_lite.helper import Eyes
+    win = {"window_id": 5, "pid": 20, "app_name": "Shop", "title": "", "layer": 0, "alpha": 1.0,
+           "bounds": {"x": 0, "y": 0, "width": 200, "height": 100}}
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: [win])
+    monkeypatch.setattr(dk.native, "display_points", lambda: (1920.0, 1080.0))
+    monkeypatch.setattr(dk, "front_app", lambda: (20, "Shop"))
+    eyes = Eyes([sys.executable, "-c", FAKE_HELPER])
+    d = dk.Desktop(dk.CuaDriver(), eyes=eyes)
+    d.reads = []
+    monkeypatch.setattr(d, "_elements_for", lambda w, p: d.reads.append(time.monotonic()) or [])
+    d.observe(0)
+    eyes.wait_quiet(0.15, 1.0)
+    d.reads.clear()
+    yield d
+    eyes.close()
+
+
+def _page_change(d, second_after):
+    """A click after which the page dims at once and shows its new content a moment later; returns that moment."""
+    import threading
+    d._acted_at = time.monotonic()
+    done = []
+
+    def later():
+        d.eyes.call("tick", delta=300)
+        time.sleep(second_after)
+        d.eyes.call("tick", delta=300)
+        done.append(time.monotonic())
+    t = threading.Thread(target=later)
+    t.start()
+    return t, done
+
+
+def test_look_waits_for_the_new_page_and_reads_controls_after_it(desk):
+    t, done = _page_change(desk, 0.18)
+    desk.settle(Action("click"))
+    desk.observe(1)
+    t.join()
+    assert len(desk.reads) == 1 and desk.reads[0] >= done[0]      # picture and control list show the same page
+
+
+def test_a_tiny_change_is_shown_to_the_model_and_counts_as_a_reaction(desk):
+    """A toggle whose icon only changes colour: no thumbnail pixel differs, but the window was redrawn."""
+    desk._acted_at, desk._pressed = time.monotonic(), ("shuffle",)
+    desk.eyes.call("tick", delta=0)
+    desk.settle(Action("click"))
+    o = desk.observe(1)
+    assert o.changed and "很小" in o.note and not desk._deaf      # picture is sent; a second click would switch it back
+    desk._acted_at, desk._pressed = time.monotonic(), ("dead",)
+    desk.settle(Action("click"))
+    assert desk.observe(2).changed and desk._deaf == {("dead",)}     # nothing redrawn at all: mouse next time
+    assert not desk.observe(3).changed                              # nothing done since: do not send the same picture
+
+
+def test_without_the_stream_controls_are_read_again_when_the_page_changed(monkeypatch):
+    from skydive_lite import desktop as dk
+    win = {"window_id": 5, "pid": 20, "app_name": "Shop", "title": "", "layer": 0, "alpha": 1.0, "bounds": _b(0, 0, 200, 100)}
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: [win])
+    monkeypatch.setattr(dk, "front_app", lambda: (10, "Claude"))
+    d = dk.Desktop(dk.CuaDriver())
+    t0 = time.monotonic()
+    page = lambda: "old" if time.monotonic() - t0 < 0.2 else "new"      # the page takes a moment to change
+    monkeypatch.setattr(d, "_behind_frame", lambda w: Frame(jpeg=b"", capture_w=200, capture_h=100, model_w=200, model_h=100,
+                                                            thumb=bytes([200 if page() == "new" else 0] * 100)))
+    seen = []
+    monkeypatch.setattr(d, "_elements_for", lambda w, p: seen.append(page()) or [])
+    d.settle(Action("click"))
+    d.observe(1, only=win)
+    assert seen[-1] == "new"
+
+
+def test_locked_screen_ends_the_task_instead_of_wasting_requests(tmp_path):
+    class Locks(FakeEnv):
+        def observe(self, step):
+            o = super().observe(step)
+            if self.acted:
+                o.app = "loginwindow"
+            return o
+    brain, env = ScriptBrain([ChatResult("", [_tc("click", {"element": 1}, 1)], Usage(), 0, raw_message={"content": None})]), Locks()
+    res = Agent(brain, env, Capabilities(vision=True, tools=True), RunConfig(task="t", use_tools=True, trace_dir=str(tmp_path)),
+                log=lambda s: None).run()
+    assert res.status == "needs_user" and "锁定" in res.summary and len(brain.requests) == 1
