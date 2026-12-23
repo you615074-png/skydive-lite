@@ -101,6 +101,7 @@ _MOVED, _LDOWN, _LUP, _RDOWN, _RUP, _LDRAG = 5, 1, 2, 3, 4, 6
 _CLICK_STATE = 1            # kCGMouseEventClickState
 _HID = 0                    # kCGHIDEventTap
 FLAGS = {"shift": 0x20000, "ctrl": 0x40000, "option": 0x80000, "cmd": 0x100000, "fn": 0x800000}
+_MOD_KEYS = {"shift": 56, "ctrl": 59, "option": 58, "cmd": 55, "fn": 63}
 
 # ANSI virtual key codes (kVK_*). Symbols map to the key that produces them; shifted symbols add shift.
 KEYCODES: dict[str, int] = {
@@ -193,8 +194,7 @@ def _mouse(kind: int, x: float, y: float, button: int = 0, click_state: int = 0,
     ev = _cg.CGEventCreateMouseEvent(None, kind, _Pt(x, y), button)
     if click_state:
         _cg.CGEventSetIntegerValueField(ev, _CLICK_STATE, click_state)
-    if flags:
-        _cg.CGEventSetFlags(ev, flags)
+    _cg.CGEventSetFlags(ev, flags)        # always: otherwise a Control still held from a shortcut makes this a right click
     _post(ev)
 
 
@@ -238,6 +238,7 @@ def scroll(x: float, y: float, direction: str, amount: int = 3) -> None:
     for _ in range(max(1, amount)):
         ev = _cg.CGEventCreateScrollWheelEvent2(None, 1, 2, dy * 3, dx * 3, 0)   # units=line
         _cg.CGEventSetLocation(ev, _Pt(x, y))
+        _cg.CGEventSetFlags(ev, 0)
         _post(ev)
         time.sleep(0.01)
 
@@ -256,6 +257,11 @@ def key(combo: str) -> None:
         _cg.CGEventSetFlags(ev, flags)
         _post(ev)
         time.sleep(0.008)
+    if flags:
+        # let go of the modifiers too: macOS otherwise believes they are still held, and the user's next click is a ⌃click
+        ev = _cg.CGEventCreateKeyboardEvent(None, _MOD_KEYS[dict.fromkeys(mods).popitem()[0]], False)
+        _cg.CGEventSetFlags(ev, 0)
+        _post(ev)
 
 
 def type_text(text: str) -> None:

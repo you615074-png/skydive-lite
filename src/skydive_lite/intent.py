@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from .guard import RISKY
 from .types import Action, Observation, Target
 
 APP_NAMES = {
@@ -112,6 +113,17 @@ def find_element(obs: Observation, name: str, pressable_only: bool = False) -> i
     return hits[0].idx if len(hits) == 1 else None
 
 
+def _starts_with(obs: Observation, name: str) -> int | None:
+    """The one control whose text begins with this name, e.g. "李娜" for the mail "李娜：周五聚餐你来吗？"."""
+    want = name.lower().removesuffix("那封").removesuffix("那条").removesuffix("那个").removesuffix("的").strip()
+    if len(want) < 2:
+        return None
+    hits = [e for e in obs.elements if (e.label or "").lower().startswith(want)
+            and re.match(r"\s*[：:，,·|\n\t—–(（]|\s+\S", e.label[len(want):])]
+    # "点删除" is not "删除 全部邮件": anything with consequences has to be named in full
+    return hits[0].idx if len(hits) == 1 and hits[0].role in PRESSABLE and not RISKY.search(hits[0].label) else None
+
+
 def quick_action(text: str, obs: Observation | None) -> list[Action] | None:
     """Return actions for a simple, unambiguous command, else None (send it to the model)."""
     raw = text.strip()
@@ -142,6 +154,8 @@ def quick_action(text: str, obs: Observation | None) -> list[Action] | None:
     if m := re.fullmatch(r"(双击|右键点?击?|右键|点击|单击|点一下|点|按)\s*(.+)", t):
         verb, name = m.group(1), m.group(2).strip()
         idx = find_element(obs, name)
+        if idx is None:
+            idx = _starts_with(obs, name)
         if idx is None:
             return None
         kind = "double_click" if verb == "双击" else ("right_click" if verb.startswith("右键") else "click")

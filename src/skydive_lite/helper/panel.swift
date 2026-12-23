@@ -197,6 +197,13 @@ struct Glass: ViewModifier {
 final class CapsulePanel: NSPanel {
     var wantsKeys = false
     override var canBecomeKey: Bool { wantsKeys }
+    /// It gives the keyboard back after each instruction; a click on the line to type into takes it again.
+    override func sendEvent(_ e: NSEvent) {
+        if e.type == .leftMouseDown, !wantsKeys, e.locationInWindow.y < 80, e.locationInWindow.x > 60, e.locationInWindow.x < frame.width - 130 {
+            show(typing: true)
+        }
+        super.sendEvent(e)
+    }
     private var fade: DispatchWorkItem?, shrink: DispatchWorkItem?
     private let host = NSHostingView(rootView: CapsuleView())
     init() {

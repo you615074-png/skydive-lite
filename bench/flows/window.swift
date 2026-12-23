@@ -15,6 +15,13 @@ win.title = a[2]
 win.contentView = web
 let url = URL(fileURLWithPath: a[1])
 web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+// without an Edit menu, macOS has nobody who handles ⌘A, ⌘C, ⌘V
+let bar = NSMenu(), edit = NSMenuItem(), menu = NSMenu(title: "Edit")
+bar.addItem(NSMenuItem()); bar.items[0].submenu = NSMenu()
+for (t, s, k) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
+    menu.addItem(withTitle: t, action: NSSelectorFromString(s), keyEquivalent: k)
+}
+edit.submenu = menu; bar.addItem(edit); app.mainMenu = bar
 let front = a.count > 8
 if front && a[8] == "focus" { DispatchQueue.main.async { app.activate(ignoringOtherApps: true); win.makeKeyAndOrderFront(nil); win.makeFirstResponder(web) } }
 if front { win.orderFrontRegardless() } else { win.orderBack(nil) }

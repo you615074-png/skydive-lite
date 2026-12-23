@@ -8,18 +8,11 @@ jobs:
   test:
     runs-on: macos-26
     timeout-minutes: 15
-    strategy: {matrix: {python: ["3.11", "3.13"]}}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: "${{ matrix.python }}"}
-      - run: pip install -e ".[dev]"
-      - run: ruff check src bench tests
-      - run: pytest -q
-  helpers:
-    runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
+    steps:                      # one job: Mac runners are scarce, several jobs may wait for a quarter of an hour
+      - uses: actions/checkout@v5
+      - run: brew install uv
+      - run: uvx ruff check src bench tests
+      - run: uv run --python 3.11 --with pytest python -m pytest -q
+      - run: uv run --isolated --python 3.13 --with pytest python -m pytest -q
       - name: compile the Swift helpers
         run: for f in src/skydive_lite/helper/*.swift; do swiftc -swift-version 5 "$f" -o /tmp/helper; done

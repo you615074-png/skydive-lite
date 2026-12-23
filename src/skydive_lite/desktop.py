@@ -514,18 +514,21 @@ class Desktop:
         self._last_win = wid
         self._front_pid = pid
         self._scene = self._scene_of(pid) if self.eyes is not None else None
+        behind = win is not None and bool(win.get("_not_front")) and self.view == "window"
         region, wins = self._region_and_ids(win, pid) if (win and self.view == "window") else (None, [])
         frame = None
         if region is not None and wins:
             # loading pages: ignore spinners, want half a second of calm; after any other action, enough calm to
             # not catch a page that has only dimmed so far (the model would spend a whole turn waiting)
-            frame = self._stream_frame(wins, region, *((0.5, 3.0, True) if self._patient else
-                                                       (QUIET_AFTER_ACTION, 1.2, False) if self._acted else
-                                                       (0.1, 1.0, False)))
+            calm = ((0.5, 3.0, True) if self._patient else (QUIET_AFTER_ACTION, 1.2, False) if self._acted else
+                    (0.1, 1.0, False))
+            frame = self._stream_frame(wins, region, *calm)
+            if frame is None and behind and self.eyes is not None and self.eyes.can_see:
+                time.sleep(0.5)                        # another recorder just started; there is no other way to see this window
+                frame = self._stream_frame(wins, region, *calm)
             if frame is not None:
                 self._patient = switched = False           # already settled
         acted, self._acted = self._acted, False
-        behind = win is not None and bool(win.get("_not_front")) and self.view == "window"
         if frame is None:
             frame = self._behind_frame(win) if behind else self.screenshot(region)      # type: ignore[arg-type]
         moved = self._last_key is None or changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS

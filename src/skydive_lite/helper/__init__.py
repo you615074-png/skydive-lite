@@ -6,6 +6,7 @@ fails or macOS permissions are missing, and desktop.py then keeps using cua-driv
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +29,22 @@ BIG_CHANGE = THUMB // 200   # spinners and carousels stay below this
 
 class HelperError(RuntimeError):
     pass
+
+
+@contextlib.contextmanager
+def my_turn(patience: float = 3.0) -> Iterator[None]:
+    """One stream start at a time, across all our programs (menu bar app, MCP server, ...): when two start in the same
+    moment, the capture service of macOS hangs for five seconds and then claims that there is no permission."""
+    os.makedirs(BIN_DIR, exist_ok=True)
+    with open(os.path.join(BIN_DIR, "stream.lock"), "w") as f:
+        end = time.monotonic() + patience
+        while time.monotonic() < end:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(0.02)
+        yield                                   # closing the file gives the turn to the next one
 
 
 @dataclass
@@ -240,7 +258,8 @@ class Eyes:
         key = (tuple(windows), rect)
         if self.watching == key:
             return self.size
-        r = self.call("watch", windows=windows, rect=[float(v) for v in rect], fps=fps)
+        with my_turn():
+            r = self.call("watch", timeout=6.0, windows=windows, rect=[float(v) for v in rect], fps=fps)
         if not r.get("ok"):
             self.watching = None
             raise HelperError(r.get("error", "watch failed"))

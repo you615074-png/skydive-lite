@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 
 import pytest
@@ -2085,3 +2086,65 @@ def test_screenshots_and_keys_are_not_sent_in_the_clear():
     assert all(map(nearby, ("localhost", "127.0.0.1", "192.168.1.5", "mac.local", "gpu"))) and not nearby("api.example.com")
     with pytest.raises(ProviderError, match="https"):
         OpenAICompat(base_url="http://api.example.com/v1", model="m", api_key="k")._new_conn()
+
+
+def test_no_modifier_stays_held_after_a_shortcut(monkeypatch):
+    """Seen for real: after ⌃⇧Space the next click came out as ⌃click, a context menu."""
+    from skydive_lite import native
+
+    class CG:
+        def __init__(self):
+            self.flags, self.sent = {}, []
+
+        def __getattr__(self, name):
+            def create(*a):
+                self.flags[len(self.flags) + 1] = None                 # None: takes over whatever is held
+                return len(self.flags)
+            return create if "Create" in name else lambda *a: None
+
+        def CGEventSetFlags(self, ev, flags):
+            self.flags[ev] = flags
+    cg = CG()
+    monkeypatch.setattr(native, "_cg", cg)
+    monkeypatch.setattr(native, "_post", lambda ev: cg.sent.append(cg.flags[ev]))
+    native.key("ctrl+shift+space")
+    assert cg.sent[0] == cg.sent[1] == native.FLAGS["ctrl"] | native.FLAGS["shift"] and cg.sent[-1] == 0
+    cg.sent.clear()
+    native.click(5, 5)
+    native.scroll(5, 5, "down", 1)
+    native.type_text("a")
+    assert set(cg.sent) == {0}
+    native.click(5, 5, mods=["cmd"])
+    assert cg.sent[-1] == native.FLAGS["cmd"]
+
+
+def test_streams_are_started_one_at_a_time(tmp_path, monkeypatch):
+    from skydive_lite import helper
+    monkeypatch.setattr(helper, "BIN_DIR", str(tmp_path))
+    order = []
+
+    def other():
+        with helper.my_turn():
+            order.append("other")
+    with helper.my_turn():
+        t = threading.Thread(target=other)
+        t.start()
+        time.sleep(0.06)
+        order.append("first")
+    t.join(2)
+    assert order == ["first", "other"]
+    with helper.my_turn():
+        t0 = time.monotonic()
+        with helper.my_turn(patience=0.05):         # somebody hangs: go on after a while
+            assert time.monotonic() - t0 < 1
+
+
+def test_a_control_can_be_called_by_the_beginning_of_its_text():
+    from skydive_lite.intent import quick_action
+    def obs(*labels):
+        return Observation(step=0, frame=None, elements=[Element(i, "AXButton", x, None, (0, 0, 9, 9)) for i, x in enumerate(labels, 1)])
+    mails = obs("账单提醒：12 月宽带账单", "李娜：周五聚餐你来吗？", "王老师：第三次实验报告")
+    assert quick_action("点李娜", mails)[0].target.element == 2 and quick_action("点一下王老师那封", mails)[0].target.element == 3
+    assert quick_action("点李娜", obs("李娜：周五", "李娜：周六")) is None              # two of them
+    assert quick_action("点李娜", obs("李娜娜的相册")) is None                          # another word
+    assert quick_action("点删除", obs("删除 全部邮件")) is None                         # more than was said

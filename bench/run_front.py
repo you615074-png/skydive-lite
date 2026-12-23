@@ -66,9 +66,9 @@ class Stage:
 
     def open(self, page: str, title: str, w: int, h: int) -> None:
         self.shut()
-        self.box = (420, 90, w, h + 28)
-        dh = native.display_points()[1]
-        self.win = subprocess.Popen([f"{self.tmp}/window", f"{HERE}/flows/{page}.html", title, "420", str(int(dh - 118 - h)), str(w), str(h),
+        dh = int(native.display_points()[1])
+        self.box = (420, dh - 90 - h - 28, w, h + 28)           # low enough to lie behind the capsule
+        self.win = subprocess.Popen([f"{self.tmp}/window", f"{HERE}/flows/{page}.html", title, "420", "90", str(w), str(h),
                                      f"{self.tmp}/s.json", "focus"])
         for _ in range(20):
             time.sleep(0.2)
@@ -200,8 +200,8 @@ def app(s: Stage) -> None:
             time.sleep(0.3)
         s.check()
         native.type_text(text)
-        time.sleep(0.25)
-        s.shot("typed-" + text[:4])
+        time.sleep(0.4)
+        s.shot(f"{len(s.rows)}-typed-" + text[:4])
         s.check()
         native.key("return")
         return time.time()

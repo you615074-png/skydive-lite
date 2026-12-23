@@ -174,12 +174,16 @@ func textRequest() -> VNRecognizeTextRequest {
     r.usesLanguageCorrection = false
     return r
 }
-/// macOS prepares the recogniser when a program first uses it: 40 s once, 0.3 s from then on. Done in the background at
-/// start; until then there is no picture text.
+/// macOS prepares the recogniser when a program first uses it: 40 s once, 0.3 s from then on. Done in the background, a
+/// little after the start so that it does not slow down the first look; until then there is no picture text.
 let reading = DispatchQueue(label: "text", qos: .userInitiated)
 nonisolated(unsafe) var canRead = false
 func prepareText() {
-    DispatchQueue.global(qos: .utility).async {
+    DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 6) {
+        // one program at a time: several at once slow the Mac down so much that screen capture stalls
+        let turn = open(NSTemporaryDirectory() + "skydive-lite-text.lock", O_CREAT | O_RDWR, 0o600)
+        if turn >= 0 { flock(turn, LOCK_EX) }
+        defer { if turn >= 0 { close(turn) } }
         guard let c = CGContext(data: nil, width: 320, height: 80, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
         c.setFillColor(.white); c.fill(CGRect(x: 0, y: 0, width: 320, height: 80))
