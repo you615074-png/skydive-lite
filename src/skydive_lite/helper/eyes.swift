@@ -315,14 +315,39 @@ func listed(_ token: String) -> AXUIElement? {
 func name(_ id: Int, token: String) {
     guard let e = listed(token) else { return reply(id, ["name": ""]) }
     AXUIElementSetMessagingTimeout(e, 0.3)
+    reply(id, ["name": called(e).name])
+}
+func called(_ e: AXUIElement) -> (role: String, name: String) {
     let v = get(e, attrs).map(text)
-    reply(id, ["name": v.count > 2 ? (v[1].isEmpty ? v[2] : v[1]) : ""])
+    return v.count > 2 ? (v[0], v[1].isEmpty ? v[2] : v[1]) : ("", "")
+}
+/// The control at a point of the screen as it is now: the button around the innermost element, if there is one.
+func at(_ id: Int, pid: pid_t, x: Double, y: Double) {
+    let app = pid > 0 ? AXUIElementCreateApplication(pid) : AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(app, 0.3)
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(app, Float(x), Float(y), &hit) == .success, var e = hit else { return reply(id, ["role": "", "name": ""]) }
+    let inner = called(e), own = inner.name.isEmpty ? text(one(e, "AXValue")) : inner.name
+    let buttons: Set<String> = ["AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXDockItem"]
+    var c = inner
+    for _ in 0..<8 where !buttons.contains(c.role) {
+        guard let p = one(e, "AXParent"), CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+        e = p as! AXUIElement; c = called(e)
+    }
+    if buttons.contains(c.role) { return reply(id, ["role": c.role, "name": c.name.isEmpty ? own : c.name]) }
+    reply(id, ["role": inner.role, "name": inner.role == "AXSecureTextField" ? "" : own])
 }
 func focus(_ id: Int) {
     let all = AXUIElementCreateSystemWide()
     AXUIElementSetMessagingTimeout(all, 0.3)
-    guard let e = one(all, "AXFocusedUIElement"), CFGetTypeID(e) == AXUIElementGetTypeID() else { return reply(id, ["secure": false]) }
-    reply(id, ["secure": text(one(e as! AXUIElement, "AXSubrole")) == "AXSecureTextField" || text(one(e as! AXUIElement, "AXRole")) == "AXSecureTextField"])
+    guard let f = one(all, "AXFocusedUIElement"), CFGetTypeID(f) == AXUIElementGetTypeID() else { return reply(id, ["secure": false]) }
+    let e = f as! AXUIElement, c = called(e)
+    var out: [String: Any] = ["secure": text(one(e, "AXSubrole")) == "AXSecureTextField" || c.role == "AXSecureTextField", "role": c.role, "name": c.name]
+    // what Return would press
+    if let w = one(e, "AXWindow"), CFGetTypeID(w) == AXUIElementGetTypeID(), let d = one(w as! AXUIElement, "AXDefaultButton"), CFGetTypeID(d) == AXUIElementGetTypeID() {
+        out["default"] = called(d as! AXUIElement).name
+    }
+    reply(id, out)
 }
 func press(_ id: Int, token: String) {
     guard let e = listed(token) else { return reply(id, ["result": "gone"]) }
@@ -358,6 +383,7 @@ func handle(_ m: [String: Any]) {
     case "text": reading.async { readText(id) }
     case "name": name(id, token: m["token"] as? String ?? "")
     case "focus": focus(id)
+    case "at": at(id, pid: pid_t(m["pid"] as? Int ?? 0), x: m["x"] as? Double ?? 0, y: m["y"] as? Double ?? 0)
     case "press": press(id, token: m["token"] as? String ?? "")
     case "grab":
         let o = m["out"] as? [Int]

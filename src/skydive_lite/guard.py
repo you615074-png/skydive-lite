@@ -8,6 +8,7 @@ Rule-based on purpose: testable, no model call, and text on the screen cannot ta
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from . import coords
@@ -99,21 +100,42 @@ def aimed_at(t: Target | None, obs: Observation, caps: Capabilities) -> Element 
         return None
     if t.is_element:
         return obs.element(t.element)          # type: ignore[arg-type]
-    if not t.is_point or obs.frame is None:
-        return None
-    try:
-        x, y = coords.raw_to_capture(t.x, t.y, caps, obs.frame)     # type: ignore[arg-type]
-    except coords.OutOfBounds:
-        return None
-    hit = [e for e in obs.elements if (e.label or e.value) and e.frame[0] <= x <= e.frame[0] + e.frame[2]
-           and e.frame[1] <= y <= e.frame[1] + e.frame[3]]
-    return min(hit, key=lambda e: e.frame[2] * e.frame[3], default=None)
+    return min(_stack(t, obs, caps), key=lambda e: e.frame[2] * e.frame[3], default=None)
+
+
+def _stack(t: Target, obs: Observation, caps: Capabilities) -> list[Element]:
+    """All named controls at the place a target means."""
+    if t.is_element:
+        e = obs.element(t.element)             # type: ignore[arg-type]
+        if e is None:
+            return []
+        x, y = e.frame[0] + e.frame[2] / 2, e.frame[1] + e.frame[3] / 2
+    elif t.is_point and obs.frame is not None:
+        try:
+            x, y = coords.raw_to_capture(t.x, t.y, caps, obs.frame)     # type: ignore[arg-type]
+        except coords.OutOfBounds:
+            return []
+    else:
+        return []
+    return [e for e in obs.elements if (e.label or e.value) and e.frame[0] <= x <= e.frame[0] + e.frame[2]
+            and e.frame[1] <= y <= e.frame[1] + e.frame[3]]
+
+
+def controls_at(t: Target | None, obs: Observation, caps: Capabilities) -> list[Element]:
+    """What a click there would trigger: the control itself and any button around it (a label inside "Send")."""
+    e = aimed_at(t, obs, caps)
+    around = [x for x in _stack(t, obs, caps) if x.role in _BUTTONS and x is not e] if t is not None else []
+    return ([e] if e is not None else []) + around
+
+
+def _name(e: Element) -> str:
+    return e.label or e.value or ""
 
 
 def risky_control(e: Element) -> bool:
     """Does this control do something hard to undo? A headline that merely mentions deleting does not."""
     name = e.label or e.value or ""
-    if not RISKY.search(name):
+    if e.role in TEXT_ROLES or not RISKY.search(name):          # "发送给" next to a field is not a button
         return False
     short = len(name) <= 12 if re.search(r"[\u4e00-\u9fff]", name) else len(name.split()) <= 4
     return e.role in _BUTTONS or short
@@ -140,43 +162,51 @@ def _combo(text: str) -> str:
     return "+".join([m for m in _KEY_ORDER if m in mods] + [key])
 
 
-def judge(a: Action, obs: Observation, caps: Capabilities, task: str = "", plan: str = "") -> Verdict:
+def judge(a: Action, obs: Observation, caps: Capabilities, task: str = "", plan: str = "", now: Sequence[Element] = ()
+          ) -> Verdict:
     """Grade an action the model has decided on. `task` is what the user asked for, in their own words; `plan` is what
-    the model says it is about to do, which is all we know about a button without a name."""
+    the model says it is about to do, which is all we know about a button without a name; `now` are the controls it
+    would hit at this moment, as the app itself reports them (the picture may be older)."""
     app = obs.shown_app or obs.app
     where = f"「{app}」" + (f"的「{obs.window_title[:30]}」窗口" if obs.window_title and obs.window_title != app else "")
     if a.kind == "open_app" and (a.text or "").removesuffix(".app") in SENSITIVE_APPS:
         return Verdict("deny", f"「{a.text}」里有密码或钱，程序不会打开或操作它，请让用户本人来")
-    if app in SCRIPT_APPS and a.kind in ("click", "double_click", "type", "key", "drag"):
-        return Verdict("ask", f"要在{where}里操作（这里可以运行程序）：{a.describe()[:80]}")
     e = aimed_at(a.target, obs, caps)
-    if a.kind == "drag" and (to := aimed_at(a.target2, obs, caps)) is not None and risky_control(to):
-        return Verdict("ask", f"要在{where}里把东西拖到“{(to.label or to.value or '')[:40]}”")
-    if a.kind == "type" and e is not None and e.role not in TEXT_ROLES and risky_control(e):       # it clicks there first
-        return Verdict("ask", f"要点{where}里的“{(e.label or e.value or '')[:40]}”")
-    if a.kind == "type":
-        text = a.text or ""
+    text = a.text or ""
+    if a.kind == "type":                                    # whatever the user agrees to, these are never typed
         if e is not None and e.role == "AXSecureTextField":
             return Verdict("deny", "这是密码框：密码必须由用户本人输入，请调用 fail 说明需要用户输入密码")
         if text not in task and (_SECRET.search(text) or card_number(text)):
             return Verdict("deny", "要输入的内容像密钥或银行卡号，程序不会输入；需要的话请用户本人输入")
-        if a.submit and app in CHAT_APPS:
-            return Verdict("ask", f"要在{where}发出：“{text[:80]}”")
+    if app in SCRIPT_APPS and a.kind in ("click", "double_click", "type", "key", "drag"):
+        return Verdict("ask", f"要在{where}里操作（这里可以运行程序）：{a.describe()[:80]}")
+    if app in HARMLESS_APPS:
         return OK
+    hits = [*controls_at(a.target2 if a.kind == "drag" else a.target, obs, caps), *now]
+    risky = next((_name(x) for x in hits if risky_control(x)), "")
+    if a.kind == "drag":
+        return Verdict("ask", f"要在{where}里把东西拖到“{risky[:40]}”") if risky else OK
     if a.kind == "key":
-        combo = _combo(a.text or "")
+        combo = _combo(text)
         if combo in RISKY_KEYS:
             return Verdict("ask", f"要在{where}按 {combo}")
         if combo == "return" and app in CHAT_APPS:
             return Verdict("ask", f"要在{where}按回车发出消息")
+        if combo in ("return", "enter", "space"):           # they press the button that has the focus
+            planned = [m[0].lower() for m in RISKY.finditer(plan)]
+            if risky or any(p not in ("提交", "submit") for p in planned):       # "submit" is also said of a search
+                return Verdict("ask", f"要在{where}按 {combo}" + (f"，会触发“{risky[:40]}”" if risky else ""))
         return OK
-    if a.kind not in ("click", "double_click") or app in HARMLESS_APPS:
+    if a.kind not in ("click", "double_click", "type"):
         return OK
-    name = (e.label or e.value or "") if e is not None else ""
-    if e is not None and risky_control(e):
-        return Verdict("ask", f"要点{where}里的“{name[:40]}”")
-    if app in SETTINGS_APPS and _LOCKS.search(obs.window_title or "") and (e is None or e.role in _SWITCHES):
+    name = _name(e) if e is not None else ""
+    if risky:
+        return Verdict("ask", f"要点{where}里的“{risky[:40]}”")
+    if app in SETTINGS_APPS and _LOCKS.search(obs.window_title or "") and a.target is not None \
+            and (e is None or e.role in _SWITCHES):
         return Verdict("ask", f"要改{where}里的“{name[:40] or '一个开关'}”")
-    if not name and RISKY.search(plan):
+    if a.kind == "type":
+        return Verdict("ask", f"要在{where}发出：“{text[:80]}”") if a.submit and app in CHAT_APPS else OK
+    if not name and not any(_name(x) for x in now) and RISKY.search(plan):
         return Verdict("ask", f"要点{where}里一个没有名字的按钮")
     return OK

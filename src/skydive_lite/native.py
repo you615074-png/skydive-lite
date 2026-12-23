@@ -264,9 +264,9 @@ def key(combo: str) -> None:
         _post(ev)
 
 
-def type_text(text: str) -> None:
+def type_text(text: str, halt: Callable[[], bool] | None = None) -> bool:
     """Type into whatever has the keyboard focus. The characters travel with the key events, so the keyboard layout
-    does not matter."""
+    does not matter. False: `halt` said stop half way."""
     lines = text.replace("\r\n", "\n").split("\n")
     for i, line in enumerate(lines):
         if i:
@@ -274,6 +274,8 @@ def type_text(text: str) -> None:
         raw = line.encode("utf-16-le")
         n = 0
         while n < len(raw):
+            if halt is not None and halt():
+                return False
             end = min(n + 32, len(raw))               # macOS drops everything after ~20 characters of one event
             if end < len(raw) and 0xD8 <= raw[end - 1] <= 0xDB:
                 end -= 2                              # keep both halves of an emoji together
@@ -285,6 +287,7 @@ def type_text(text: str) -> None:
                 _post(ev)
                 time.sleep(0.004)
             n = end
+    return True
 
 
 # ------------------------------------------------------------------ the user's own keyboard and mouse

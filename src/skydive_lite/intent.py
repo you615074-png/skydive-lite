@@ -116,8 +116,8 @@ def find_element(obs: Observation, name: str, pressable_only: bool = False) -> i
 def _starts_with(obs: Observation, name: str) -> int | None:
     """The one control whose text begins with this name, e.g. "李娜" for the mail "李娜：周五聚餐你来吗？"."""
     want = name.lower().removesuffix("那封").removesuffix("那条").removesuffix("那个").removesuffix("的").strip()
-    if len(want) < 2:
-        return None
+    if len(want) < 2 or any((e.label or "").strip().lower() == want for e in obs.elements):
+        return None                         # several are called exactly that: ask, do not take a third one
     hits = [e for e in obs.elements if (e.label or "").lower().startswith(want)
             and re.match(r"\s*[：:，,·|\n\t—–(（]|\s+\S", e.label[len(want):])]
     # "点删除" is not "删除 全部邮件": anything with consequences has to be named in full

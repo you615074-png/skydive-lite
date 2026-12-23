@@ -59,6 +59,7 @@ class App:
         self.ears: tuple[Any, Any] | None = None        # recognisers, once loaded
         self.voice: Any = None                          # the running VoiceInput
         self._lock = threading.Lock()
+        self._trying = threading.Lock()
 
     # ---------------------------------------------------------------- the model
     def connect(self, provider: str, model: str) -> tuple[Any, Any]:
@@ -77,6 +78,10 @@ class App:
                 "pick": pick, "model": self.a.model or c.get("model") or ""}
 
     def try_model(self, provider: str, model: str, key: str) -> None:
+        with self._trying:                              # one at a time: each puts its key into the environment
+            self._try_model(provider, model, key)
+
+    def _try_model(self, provider: str, model: str, key: str) -> None:
         env = PRESETS[provider]["api_key_env"]
         before = os.environ.get(env)
         if key:
@@ -220,7 +225,7 @@ def main(a: argparse.Namespace) -> None:
         except (Exception, SystemExit) as e:
             print(f"== 还没有可用的模型：{e}")
         app.sess = LiveSession(brain, desk, caps, lambda task: RunConfig(
-            task=task, max_steps=a.steps, use_tools=app.sess.caps.tools, confirm_all=a.confirm == "all"),
+            task=task, max_steps=a.steps, use_tools=app.sess.caps is not None and app.sess.caps.tools, confirm_all=a.confirm == "all"),
             inbox, speaker, sources=[panel], local=local, ui=panel)
         app.sess.hands = hands
         app.sess.attentive = lambda: panel.open or app.voice is not None

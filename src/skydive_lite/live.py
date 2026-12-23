@@ -30,15 +30,16 @@ import time
 import uuid
 import wave
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
-from .guard import detect_blocker
+from .guard import detect_blocker, judge
 from .hear import Heard, Lexicon, up_or_down
 from .helper import HelperError
 from .intent import is_exit, is_stop, quick_action
 from .names import Names
+from .types import Capabilities
 
 # No initial prompt: in tests a vocabulary prompt fixed one long sentence but made whisper drop or rewrite short
 # commands ("点七" -> "" / "点击"). Homophone slips are fixed in intent.fix_slips and by the model instead.
@@ -727,7 +728,7 @@ class LiveSession:
                 self.ui.result("error", "我看不到要操作的窗口。" + str(e)[:120])
                 self.records.append(TurnRecord(text, u.source, "model", "error", None, time.time() - t0, str(e)))
                 continue
-            acts, path = (quick_action(text, obs), "fast") if self.fast_path else (None, "fast")
+            acts, path = (_as_said(quick_action(text, obs)), "fast") if self.fast_path else (None, "fast")
             if obs.system_prompt:                   # permission dialogs are the user's own; the agent loop says so
                 acts = None
             elif not acts and not getattr(self.make_cfg(text), "confirm_all", False):
@@ -801,6 +802,8 @@ class LiveSession:
             return None
         d = self.local.decide(text, obs)
         a = d.action()
+        if a is not None and judge(a, obs, self.caps or Capabilities(), text).level != "ok":
+            a, d.why = None, "要先问你"
         if a is None:
             self.log(f"◎ 交给云端模型（{d.why}，{d.ms:.0f} ms）")
             return None
@@ -810,7 +813,7 @@ class LiveSession:
 
     def _quick(self, text: str, obs: Any) -> str | None:
         """Run a simple interjected command right away (mid-task). Returns what was done, or None."""
-        acts = quick_action(text, obs)
+        acts = _as_said(quick_action(text, obs))
         if not acts or obs.system_prompt:
             return None
         lines = []
@@ -821,6 +824,11 @@ class LiveSession:
             if not r.get("ok"):
                 break
         return "；".join(lines)
+
+
+def _as_said(acts: list[Any] | None) -> list[Any] | None:
+    """Key presses the user has asked for by name need no further question, whatever has the focus."""
+    return [replace(a, cleared=("*",)) if a.kind == "key" else a for a in acts] if acts else acts
 
 
 def _since(t: float | None, t0: float) -> float | None:

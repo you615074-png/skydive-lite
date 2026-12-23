@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from .codec import LINE_PROTOCOL_HELP, TOOL_SPECS, DecodeError, coord_sentence, decode_text, decode_tool_call
 from .coords import OutOfBounds
-from .guard import detect_blocker, judge, redact
+from .guard import aimed_at, detect_blocker, judge, redact
 from .intent import is_stop, yes_or_no
 from .providers import ChatResult, ProviderError, StreamAborted, image_part
 from .types import Action, Capabilities, NeedsUser, Observation, Usage
@@ -107,6 +107,9 @@ def observation_text(obs: Observation, caps: Capabilities) -> str:
     return "\n".join(parts)
 
 
+_PRIVATE = re.compile(r"密码|口令|验证码|密钥|卡号|安全码|\b(password|passcode|pin|cvv|cvc|api key|verification code|one-time code)\b", re.IGNORECASE)
+
+
 def _plan(intent: str) -> str:
     """The last sentence of what the model says: the thing it is about to do."""
     return re.split(r"(?<=[。；！!;])\s*", intent.strip().replace("\n", " ").rstrip("。；;"))[-1]
@@ -145,7 +148,7 @@ class Agent:
         self.quick: Callable[[str, Observation], str | None] | None = None   # runs simple interjections directly
         self.ask: Callable[[str], str | None] | None = None      # puts a question to the user; None: nobody answers
         self.hands: Any = None                    # native.UserInput: is the user at the keyboard?
-        self._agreed: tuple[str, bool] | None = None             # (question just answered yes, was a Cancel button there?)
+        self._agreed: tuple[str, Observation] | None = None      # the question just answered yes, and the screen then
         self._stop: tuple[str, str] | None = None                # (status, summary) once the run has to end
         self._t_turn = time.time()
         self._live_s = 0.0
@@ -393,13 +396,16 @@ class Agent:
     # ---------------------------------------------------------------- execution
     def _grade(self, a: Action, obs: Observation, intent: str = "") -> tuple[str, str]:
         """(ok | ask | deny, why). Every action the model decides on goes through here."""
-        v = judge(a, obs, self.caps, self.cfg.task if self.cfg.own_words else "", _plan(intent))
+        now = under(a, obs, self.caps) if (under := getattr(self.env, "under", None)) is not None else []
+        v = judge(a, obs, self.caps, self.cfg.task if self.cfg.own_words else "", _plan(intent), now)
         if v.level == "ok" and self.cfg.confirm_all and a.kind not in ("wait", "point", "ask_user", "done", "fail"):
             e = obs.element(a.target.element) if a.target is not None and a.target.is_element else None   # type: ignore[arg-type]
             return "ask", "要执行 " + a.describe() + (f"（{e.label or e.value or e.role[2:]}）" if e is not None else "")
         return v.level, v.why
 
     def _question(self, a: Action, trace: Trace, step: int) -> dict[str, Any]:
+        if _PRIVATE.search(a.text or ""):               # the answer would travel to the model and into the record
+            return {"ok": False, "error": "密码、验证码、卡号不能问用户要。请调用 fail，说明这一步要用户自己在屏幕上输入"}
         answer = self.ask(a.text or "") if self.ask is not None else None
         trace.write("question", step=step, question=a.text, answer=answer)
         if answer is None:
@@ -410,11 +416,23 @@ class Agent:
             return {"ok": False, "error": "用户喊停"}
         return {"ok": True, "target": "用户回答：" + answer}
 
-    def _consent(self, why: str, obs: Observation, intent: str, trace: Trace, step: int) -> dict[str, Any] | None:
+    def _asks_again(self, why: str, a: Action, obs: Observation) -> bool:
+        """Is this the app's own "delete? [cancel] [delete]" after the user has just said yes to the same thing? Both
+        buttons must be new and next to each other: the "delete" of another item further down needs its own yes."""
+        e = aimed_at(a.target, obs, self.caps)
+        if self._agreed is None or self._agreed[0] != why or e is None:
+            return False
+        old = {(x.label, x.frame) for x in self._agreed[1].elements}
+        x, y, w, h = e.frame
+        return (e.label, e.frame) not in old and any(
+            (c.label or "").strip().lower() in ("取消", "cancel") and (c.label, c.frame) not in old
+            and abs(c.frame[0] - x) <= 6 * max(w, c.frame[2]) and abs(c.frame[1] - y) <= 4 * max(h, c.frame[3])
+            for c in obs.elements)
+
+    def _consent(self, why: str, a: Action, obs: Observation, intent: str, trace: Trace, step: int) -> dict[str, Any] | None:
         """Ask the user before something risky. None: go ahead."""
-        cancel = any((e.label or "").strip().lower() in ("取消", "cancel") for e in obs.elements)
-        agreed, self._agreed = self._agreed, None
-        if agreed == (why, False) and cancel:
+        again, self._agreed = self._asks_again(why, a, obs), None
+        if again:
             trace.write("confirm", step=step, question=why, answer="", allowed=True)
             return None                 # the app's own "delete? [cancel] [delete]" after the user has just said yes
         plan = _plan(intent)[:70]
@@ -422,7 +440,7 @@ class Agent:
         yes = yes_or_no(answer) if answer is not None else None
         trace.write("confirm", step=step, question=why, answer=answer, allowed=yes is True)
         if yes:
-            self._agreed = (why, cancel)
+            self._agreed = (why, obs)
             return None
         if answer is None:
             self._stop = ("needs_user", why + "，需要你同意。没有得到回答，没有执行。")
@@ -446,22 +464,23 @@ class Agent:
     def _execute(self, a: Action, obs: Observation, intent: str, trace: Trace, step: int) -> tuple[bool, str]:
         t_act = time.time()
         try:
-            level, why = self._grade(a, obs, intent)
+            # the closer look comes first: what is graded (and shown to the user) must be what is done
+            a2, obs2, note = self._maybe_refine(a, obs, intent, trace, step)
+            level, why = self._grade(a2, obs2, intent)
             if level == "ok" and a.kind not in ("wait", "point"):
                 self._agreed = None             # a yes covers the very next thing only
             r = {"ok": False, "error": why} if level == "deny" else self._question(a, trace, step) \
-                if a.kind == "ask_user" else self._consent(why, obs, intent, trace, step) if level == "ask" \
-                else self._hands_off(a, obs)
+                if a.kind == "ask_user" else self._consent(why, a2, obs2, intent, trace, step) if level == "ask" \
+                else self._hands_off(a2, obs2)
             if r is None:
-                a2, obs2, note = self._maybe_refine(a, obs, intent, trace, step)
-                if a2 is not a and level == "ok":       # the closer look may have moved it onto something else
-                    level, why = self._grade(a2, obs2, intent)
-                    r = {"ok": False, "error": why} if level == "deny" else \
-                        self._consent(why, obs, intent, trace, step) if level == "ask" else None
-                if r is None:
-                    r = {"ok": False, "error": "用户喊停"} if self._stopped() else self.env.act(a2, obs2, self.caps)
-                if note:
-                    r.setdefault("refine", note)
+                if level == "ask":
+                    a2 = dataclasses.replace(a2, cleared=(why,))
+                desk = getattr(self.env, "env", self.env)
+                if hasattr(desk, "halt"):
+                    desk.halt = self._stopped           # long texts can be stopped half way
+                r = {"ok": False, "error": "用户喊停"} if self._stopped() else self.env.act(a2, obs2, self.caps)
+            if note:
+                r.setdefault("refine", note)
         except OutOfBounds as e:
             r = {"ok": False, "error": str(e)}
         except Exception as e:  # driver errors must not kill the run; report back to the model

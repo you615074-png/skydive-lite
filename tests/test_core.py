@@ -1502,6 +1502,12 @@ def _scene(role="AXButton", label="", app="Safari", title="", value=None):
 CLICK1 = Action("click", target=Target(element=1))
 
 
+def _dialog(o, moved=True):
+    """The app's own question: a new pair of buttons next to each other."""
+    e = dataclasses.replace(o.elements[0], frame=(400, 300, 60, 30)) if moved else o.elements[0]
+    return dataclasses.replace(o, elements=[e, Element(2, "AXButton", "取消", None, (e.frame[0] - 80, e.frame[1], 60, 30))])
+
+
 @pytest.mark.parametrize("action,scene,level", [
     # clicks: buttons that send, delete, install ... in Chinese and English
     *[(CLICK1, {"label": t}, "ask") for t in (
@@ -1574,13 +1580,11 @@ def test_risky_actions_wait_for_a_yes(tmp_path, brain, answer, status, acted):
 
 
 def test_the_apps_own_confirmation_dialog_is_not_asked_about_again(tmp_path):
-    cancel = Element(idx=2, role="AXButton", label="取消", value=None, frame=(0, 0, 9, 9))
-
-    def scenes(dialog):
+    def scenes(dialog, same_place=False):
         class Env(FakeEnv):
             def observe(self, step):
                 o = _scene(label="删除", app="云盘")
-                return dataclasses.replace(o, step=step, elements=o.elements + ([cancel] if dialog(step) else []))
+                return dataclasses.replace(_dialog(o, moved=not same_place) if dialog(step) else o, step=step)
         env, asked = Env(), []
         click = [ChatResult("先点删除。", [_tc("click", {"element": 1}, i)], Usage(), 0, raw_message={}) for i in range(3)]
         ag = Agent(ScriptBrain([*click, ChatResult("", [_tc("done", {}, 9)], Usage(), 0, raw_message={})]), env,
@@ -1590,6 +1594,7 @@ def test_the_apps_own_confirmation_dialog_is_not_asked_about_again(tmp_path):
         return len(env.acted), len(asked)
     assert scenes(lambda step: step == 1) == (3, 2)          # menu: asked; dialog: covered by that; next file: asked
     assert scenes(lambda step: False)[1] == 3                # no dialog in between: three separate deletions
+    assert scenes(lambda step: step == 1, same_place=True)[1] == 3     # some Cancel appeared, but "delete" is the next item's
 
 
 def test_nobody_to_ask_means_no(tmp_path):
@@ -2003,8 +2008,7 @@ def test_a_yes_does_not_cover_a_later_deletion(tmp_path):
     agent = Agent(None, env, Capabilities(), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
     agent.ask = lambda q: asked.append(q) or "确定"
     t = Trace(agent.cfg)
-    first, dialog = _scene(label="删除"), _scene(label="删除")
-    dialog.elements.append(Element(2, "AXButton", "取消", None, (0, 0, 9, 9)))
+    first, dialog = _scene(label="删除"), _dialog(_scene(label="删除"))
     agent._execute(CLICK1, first, "", t, 1)
     agent._execute(CLICK1, dialog, "", t, 2)                     # the app's own "delete? [cancel] [delete]"
     assert len(asked) == 1 and len(env.acted) == 2
@@ -2072,6 +2076,146 @@ def test_input_is_refused_when_the_screen_has_moved_on(eyes, monkeypatch):
               "bounds": {"x": 0, "y": 0, "width": 400, "height": 200}}
     monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: [prompt])
     assert "权限" in d.act(Action("click", target=Target(element=4)), obs, Capabilities())["error"] and not clicks
+
+
+class _Page:
+    """Eyes for a page that has changed since the look: what is there now, and what has the focus."""
+    can_see = can_press = alive = True
+    user_stopped = False
+
+    def __init__(self, at=("AXButton", ""), focus=None):
+        self.now, self.focus = at, focus or {}
+
+    def at(self, x, y, pid=0):
+        return self.now
+
+    def focused(self):
+        return self.focus
+
+    def secret_focus(self):
+        return self.focus.get("secure", False)
+
+
+def _page_desk(monkeypatch, page):
+    from skydive_lite import desktop as dk
+    did = []
+    monkeypatch.setattr(dk.native, "available", lambda: True)
+    monkeypatch.setattr(dk.native, "windows_front_to_back", list)
+    monkeypatch.setattr(dk, "front_app", lambda: (20, "Safari"))
+    for name in ("click", "key", "drag"):
+        monkeypatch.setattr(dk.native, name, lambda *a, _n=name, **k: did.append(_n))
+    d = dk.Desktop(dk.CuaDriver(), eyes=page)
+    monkeypatch.setattr(d, "_pt", lambda x, y: (x, y))
+    return d, did
+
+
+def test_what_is_there_now_counts_not_what_the_picture_showed(tmp_path, monkeypatch):
+    from skydive_lite.agent import Trace
+    d, did = _page_desk(monkeypatch, _Page(("AXButton", "立即付款")))
+    obs = dataclasses.replace(_scene(label="下一步"), pid=20)
+    at = Action("click", target=Target(x=80, y=70))
+    caps = Capabilities(coord_mode="pixel")
+    asked = []
+    agent = Agent(None, d, caps, RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    agent.ask = lambda q: asked.append(q) or "取消"
+    agent._execute(at, obs, "点下一步", Trace(agent.cfg), 1)
+    assert "立即付款" in asked[0] and not did                       # the model's click: the user is asked about the new button
+    r = d.act(at, obs, caps)
+    assert not r["ok"] and "立即付款" in r["error"] and not did      # changed after that: refused
+    assert d.act(dataclasses.replace(at, cleared=("要点「Safari」里的“立即付款”",)), obs, caps)["ok"] and did == ["click"]
+    d.eyes.now = ("AXLink", "下一步")
+    assert d.act(at, obs, caps)["ok"]
+
+
+def test_return_and_space_press_the_button_with_the_focus(monkeypatch):
+    d, did = _page_desk(monkeypatch, _Page(focus={"role": "AXButton", "name": "删除", "default": "好"}))
+    obs, caps = dataclasses.replace(_scene(label="文件"), pid=20), Capabilities()
+    space = Action("key", text="space")
+    assert not d.act(space, obs, caps)["ok"] and not did
+    assert _level(space, obs) == "ok"
+    from skydive_lite.guard import judge
+    assert judge(space, obs, caps, now=d.under(space, obs, caps)).level == "ask"
+    assert d.act(dataclasses.replace(space, cleared=("*",)), obs, caps)["ok"]          # "按空格", said by the user
+    d.eyes.focus = {"role": "AXTextField", "name": "搜索", "default": "Don't Save"}
+    assert d.act(space, obs, caps)["ok"] and not d.act(Action("key", text="return"), obs, caps)["ok"]
+    assert _level(Action("key", text="return"), obs, plan="按回车确认删除") == "ask"
+    assert _level(Action("key", text="return"), obs, plan="按回车提交搜索") == "ok"
+
+
+def test_a_password_cannot_be_typed_letter_by_letter(monkeypatch):
+    d, did = _page_desk(monkeypatch, _Page(focus={"secure": True}))
+    obs, caps = dataclasses.replace(_scene("AXSecureTextField", "密码"), pid=20), Capabilities()
+    for k in ("a", "shift+a", "7", "cmd+v"):
+        assert "密码" in d.act(Action("key", text=k), obs, caps)["error"]
+    assert not did and d.act(Action("key", text="escape"), obs, caps)["ok"]
+
+
+def test_a_label_inside_a_risky_button_is_that_button():
+    o = _scene(label="发送")
+    o.elements.append(Element(2, "AXStaticText", "纸飞机", None, (110, 105, 20, 20)))
+    assert _level(Action("click", target=Target(element=2)), o) == "ask"
+    assert _level(Action("type", target=Target(element=2), text="x"), o) == "ask"
+    # the user's yes does not make the program type keys
+    assert _level(Action("type", text="sk-" + "a1B2" * 8), _scene(app="Script Editor")) == "deny"
+
+
+def test_a_closer_look_after_the_yes_cannot_swap_the_target(tmp_path, monkeypatch):
+    from skydive_lite.agent import Trace
+    env, asked = FakeEnv(), []
+    agent = Agent(None, env, Capabilities(), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    agent.ask = lambda q: asked.append(q) or "确定"
+    o = _scene(label="删除")
+    o.elements.append(Element(2, "AXButton", "清空回收站", None, (500, 500, 60, 30)))
+    monkeypatch.setattr(agent, "_maybe_refine", lambda a, obs, *r: (Action("click", target=Target(element=2)), obs, "moved"))
+    agent._execute(CLICK1, o, "", Trace(agent.cfg), 1)
+    assert "清空回收站" in asked[0]                                   # the question names what will really be pressed
+
+
+def test_the_model_cannot_ask_for_a_password(tmp_path):
+    from skydive_lite.agent import Trace
+    agent = Agent(None, FakeEnv(), Capabilities(), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    agent.ask = lambda q: pytest.fail("asked")
+    ok, line = agent._execute(Action("ask_user", text="请告诉我你的登录密码"), _scene(), "", Trace(agent.cfg), 1)
+    assert not ok and "密码" in line
+
+
+def test_a_stop_ends_long_typing(monkeypatch):
+    from skydive_lite import native
+    posted = []
+    monkeypatch.setattr(native, "_post", posted.append)
+    monkeypatch.setattr(native, "_cg", type("CG", (), {"__getattr__": lambda s, n: lambda *a: 1})())
+    assert native.type_text("一二三四五六七八九十" * 20, lambda: len(posted) >= 4) is False and len(posted) == 4
+    assert native.type_text("好") is True
+
+
+def test_mcp_stop_between_taking_and_starting_a_call(tmp_path, monkeypatch):
+    s, call = _mcp(tmp_path, monkeypatch)
+    get = s.jobs.get
+
+    def slow():
+        m = get()
+        if m is not None:
+            s.stop()                    # Esc Esc exactly when the call is neither waiting nor running
+        return m
+    s.jobs.get = slow
+    r, = call(_use(1, "act", commands="click #1"))
+    assert r["result"]["isError"] and s.desk.acted == []
+
+
+def test_the_local_model_does_not_do_what_needs_a_question(tmp_path):
+    from skydive_lite.live import Inbox, LiveSession, Speaker
+    from skydive_lite.local import Decision
+    from skydive_lite.names import Names
+    o = _scene("AXCheckBox", "FileVault", app="System Settings", title="Privacy & Security")
+
+    class Local:
+        names = Names(cache_dir="/nonexistent", sources=())
+
+        def decide(self, text, obs):
+            return Decision(obs.elements[0], how="look")
+    sess = LiveSession(None, FakeEnv(), None, lambda t: None, Inbox(), Speaker(enabled=False), log=lambda s: None, watch=False, local=Local())
+    assert sess._ask_local("把那个关掉", o) is None
+    assert sess._ask_local("点那个", _scene(label="下一页")) is not None
 
 
 def test_an_app_is_opened_by_name_only(monkeypatch):
@@ -2148,3 +2292,4 @@ def test_a_control_can_be_called_by_the_beginning_of_its_text():
     assert quick_action("点李娜", obs("李娜：周五", "李娜：周六")) is None              # two of them
     assert quick_action("点李娜", obs("李娜娜的相册")) is None                          # another word
     assert quick_action("点删除", obs("删除 全部邮件")) is None                         # more than was said
+    assert quick_action("点Alice", obs("Alice", "Alice", "Alice: Details")) is None     # which one? not a third

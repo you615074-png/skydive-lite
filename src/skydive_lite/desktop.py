@@ -9,11 +9,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import coords, native
-from .guard import RISKY, SENSITIVE_APPS, redact
+from .guard import HARMLESS_APPS, RISKY, SENSITIVE_APPS, controls_at, redact, risky_control
 from .helper import Eyes, HelperError
 from .imaging import changed_pixels, crop_png, model_size, png_size, thumbnail, to_model_jpeg
 from .types import Action, Capabilities, Element, Frame, NeedsUser, Observation, Target
@@ -127,6 +128,9 @@ class CuaDriver:
         if isinstance(data, dict) and data.get("error") and p.returncode != 0:
             raise DriverError(f"{tool}: {json.dumps(data['error'], ensure_ascii=False)[:400]}")
         return data
+
+
+STOPPED = "你点了“停止共享”，所以不再看屏幕了。要继续，再说一次要做什么就行。"
 
 
 class SharingStopped(DriverError, NeedsUser):
@@ -246,6 +250,7 @@ class Desktop:
     protect: set[str] = PROTECTED_APPS
     hidden: frozenset[str] = frozenset(SENSITIVE_APPS | {"Skydive Lite"})     # never in a picture of the whole screen
     overlay: Any = None
+    halt: Callable[[], bool] | None = None      # has the user called a stop? asked while typing long texts
     eyes: Eyes | None = None
     _worked: set[int] | frozenset[int] = frozenset()
 
@@ -351,7 +356,10 @@ class Desktop:
                 return Frame(jpeg=shot.jpeg(x, y, w, h, mw, mh), capture_w=w, capture_h=h, model_w=mw, model_h=mh,
                              scale=self.scale, thumb=shot.gray(x, y, w, h), offset_x=x, offset_y=y, region=kind)
         # cua-driver captures everything there is, so this way is closed while something private is on the screen
-        for w in native.windows_front_to_back():
+        seen = native.windows_front_to_back()
+        if not seen:
+            raise DriverError("读不到窗口列表，不知道画面里有没有受保护的应用，所以没有截图。")
+        for w in seen:
             if w.get("app_name") in self.hidden and w.get("alpha", 1.0) > 0.05 and _overlap(w["bounds"], region_pts):
                 raise DriverError(f"「{w['app_name']}」的窗口也在画面里，它受保护，所以没有截图。请先把它最小化。")
         png, cw, ch = self._capture()
@@ -495,7 +503,7 @@ class Desktop:
     def observe(self, step: int, _retry: bool = True, only: dict[str, Any] | None = None) -> Observation:
         """Look at the front window (or at the window `only`, wherever it lies)."""
         if self.eyes is not None and self.eyes.user_stopped:
-            raise SharingStopped("你点了“停止共享”，所以不再看屏幕了。要继续，再说一次要做什么就行。")
+            raise SharingStopped(STOPPED)
         self._revive()
         pid, app = front_app()
         try:
@@ -530,6 +538,8 @@ class Desktop:
                 self._patient = switched = False           # already settled
         acted, self._acted = self._acted, False
         if frame is None:
+            if self.eyes is not None and self.eyes.user_stopped:       # just now, while we were looking
+                raise SharingStopped(STOPPED)
             frame = self._behind_frame(win) if behind else self.screenshot(region)      # type: ignore[arg-type]
         moved = self._last_key is None or changed_pixels(frame.thumb, self._last_key[0]) >= CHANGED_MIN_PIXELS
         patient, self._patient = self._patient, False
@@ -782,6 +792,37 @@ class Desktop:
                                              "请先用 open_app 切到要操作的应用。"}
         return None
 
+    def under(self, a: Action, obs: Observation, caps: Capabilities) -> list[Element]:
+        """The controls an action would hit right now, asked of the app itself: the picture may be older than the page."""
+        if self.eyes is None or not self.eyes.can_press or self.dry_run:
+            return []
+        try:
+            if a.kind == "key":
+                mods, key = native.parse_combo(a.text or "")
+                if mods or key not in ("return", "enter", "space"):
+                    return []
+                f = self.eyes.focused()
+                found = [(f.get("role", ""), f.get("name", ""))]
+                if key != "space":
+                    found.append(("AXButton", f.get("default", "")))
+            else:
+                t = a.target2 if a.kind == "drag" else a.target if a.kind in ("click", "double_click", "type") else None
+                if t is None or (a.kind == "click" and self._pressable(a, obs) is not None):
+                    return []                               # pressed by name, checked in _press
+                x, y, _ = self.resolve(t, obs, caps)
+                found = [self.eyes.at(*self._pt(x, y), 0 if a.kind == "drag" else obs.pid or 0)]
+        except (HelperError, coords.OutOfBounds, ValueError):
+            return []
+        return [Element(0, role, name, None, (0, 0, 0, 0)) for role, name in found if name]
+
+    def _turned_risky(self, a: Action, obs: Observation, caps: Capabilities) -> str:
+        """Name of a risky control that is there now but was neither seen when deciding nor agreed to by the user."""
+        if "*" in a.cleared or (obs.shown_app or obs.app) in HARMLESS_APPS:
+            return ""
+        seen = [e.label or e.value or "" for e in controls_at(a.target2 if a.kind == "drag" else a.target, obs, caps)]
+        return next((e.label for e in self.under(a, obs, caps) if risky_control(e) and e.label not in seen
+                     and not any(e.label[:40] in c for c in a.cleared)), "")
+
     def _secret_focus(self) -> bool:
         if self.eyes is not None and self.eyes.can_press:
             with contextlib.suppress(HelperError):
@@ -851,7 +892,11 @@ class Desktop:
         if a.kind not in ("wait", "point", "done", "fail") and not obs.system_prompt and not self.dry_run \
                 and (prompt := self.system_prompt_window()):
             return {"ok": False, "error": f"刚弹出了系统权限窗口（{prompt}），没有执行。这要用户本人处理"}
+        if self.eyes is not None and self.eyes.user_stopped and a.kind not in ("wait", "done", "fail"):
+            return {"ok": False, "error": "用户点了“停止共享”，没有执行"}
         r = self._press(a, obs) if a.kind == "click" else None
+        if r is None and (name := self._turned_risky(a, obs, caps)):
+            return {"ok": False, "error": f"那里现在是“{name[:40]}”，和刚才看到的不一样，没有执行。请看新截图再决定"}
         if r is None:
             r = self._act(a, obs, caps)
         if r.get("ok") and obs.in_front and obs.pid and a.kind not in ("done", "fail", "wait", "open_app", "point"):
@@ -884,6 +929,9 @@ class Desktop:
                 return {"ok": False, "error": str(e)}
             if self.dry_run:
                 return {"ok": True, "dry_run": a.describe()}
+            writes = not set(mods) - {"shift"} and (len(key) == 1 or key == "space") or (mods == ["cmd"] and key == "v")
+            if writes and self._secret_focus():             # letter by letter is typing, too
+                return {"ok": False, "error": "光标在密码框里：密码必须由用户本人输入，请调用 fail 说明需要用户输入密码"}
             if fast:
                 try:
                     native.key(a.text or "")
@@ -915,7 +963,7 @@ class Desktop:
             if fast:
                 native.scroll(*self._pt(x, y), a.direction or "down", min(max(a.amount or 3, 1), 30))
                 return {"ok": True, "target": desc, "via": "native"}
-            r = self.d.call("scroll", {"x": x, "y": y, "direction": a.direction, "amount": a.amount or 3,
+            r = self.d.call("scroll", {"x": x, "y": y, "direction": a.direction, "amount": min(max(a.amount or 3, 1), 30),
                                        "scope": "desktop", "session": s})
             return {**_checked(r), "target": desc}
         if a.kind in ("click", "double_click", "right_click", "type"):
@@ -950,8 +998,8 @@ class Desktop:
                 return {"ok": False, "target": desc,
                         "error": "光标在密码框里：密码必须由用户本人输入，请调用 fail 说明需要用户输入密码"}
             if fast:
-                native.type_text(a.text or "")
-                r = {"ok": True}
+                done = native.type_text(a.text or "", self.halt)
+                r = {"ok": done, **({} if done else {"error": "用户喊停，只输入了前面一部分"})}
             else:
                 r = _checked(self.d.call("type_text", {"text": a.text or "", "scope": "desktop",
                                                        "delivery_mode": "foreground", "session": s}))

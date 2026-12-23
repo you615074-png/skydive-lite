@@ -41,6 +41,7 @@ class Action:
     amount: int | None = None              # scroll ticks / wait ms
     submit: bool = False                   # type: press return afterwards
     call_id: str | None = None             # tool_call id when it came from native tool calling
+    cleared: tuple[str, ...] = ()          # names of risky controls the user has agreed to; "*": their own explicit words
 
     def describe(self) -> str:
         def t(tg: Target | None) -> str:

@@ -247,6 +247,15 @@ class Eyes:
         """Is the cursor in a password field?"""
         return bool(self.call("focus", timeout=0.5).get("secure"))
 
+    def focused(self) -> dict[str, Any]:
+        """The control with the keyboard focus: role, name, and "default", the button Return would press."""
+        return self.call("focus", timeout=0.5)
+
+    def at(self, x: float, y: float, pid: int = 0) -> tuple[str, str]:
+        """(role, name) of the control at this point of the screen right now; pid: only within this app."""
+        r = self.call("at", timeout=0.7, x=float(x), y=float(y), pid=pid)
+        return r.get("role", ""), r.get("name", "")
+
     def press(self, token: str) -> str:
         """done | unsure (delivered, no answer) | gone (control disappeared) | unsupported (nothing happened)."""
         return self.call("press", token=token)["result"]

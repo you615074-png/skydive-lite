@@ -59,6 +59,7 @@ class Server:
         self.running: Any = None                # id of the call being worked on
         self.closed = False
         self.dropped: set[Any] = set()          # cancelled before they started
+        self.stops = 0                          # every call carries the number of stops before it arrived
         self._lock = threading.Lock()           # one message at a time on stdout
         self._turn = threading.Lock()           # starting and stopping a call
         self._model: tuple[Any, Capabilities] | None = None
@@ -95,7 +96,7 @@ class Server:
         elif method == "tools/list":
             self.send({"id": rid, "result": {"tools": TOOLS}})
         elif method == "tools/call":
-            self.jobs.put(m)
+            self.jobs.put({**m, "stops": self.stops})
         else:
             self.send({"id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
 
@@ -112,16 +113,14 @@ class Server:
             self.closed = self.closed or close
             if self.running is not None:
                 self.inbox.put(Utterance("停", "esc"))
-            for m in list(self.jobs.queue):
-                if m is not None:
-                    self.dropped.add(m["id"])
+            self.stops += 1
 
     def work(self) -> None:
         while (m := self.jobs.get()) is not None:
             with self._turn:
                 if self.closed:
                     return
-                if m["id"] in self.dropped:
+                if m["id"] in self.dropped or m["stops"] != self.stops:
                     self.dropped.discard(m["id"])
                     self.send({"id": m["id"], "result": {"content": [{"type": "text", "text": "用户喊停，没有执行。"}], "isError": True}})
                     continue
