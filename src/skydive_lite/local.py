@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .desktop import PRESS_ROLES
+from .guard import RISKY
 from .intent import _CN_DIGITS, LABEL_SYNONYMS
 from .names import Names, has_cjk
 from .names import norm as _norm
@@ -57,13 +58,6 @@ CHECK = ("You check whether a button matches what the user asked for. The user o
 CANDIDATE_ROLES = {"AXButton", "AXImage", "AXRadioButton", "AXMenuButton", "AXTextField", "AXStaticText", "AXCheckBox",
                    "AXPopUpButton", "AXLink", "AXMenuItem", "AXTab", "AXSearchField", "AXDisclosureTriangle"}
 
-# Never decided locally, however sure the model is: hard to undo or affecting other people.
-RISKY = re.compile(
-    r"删除|移除|移到废纸篓|废纸篓|抹掉|清倒|清空|发送|发出|提交|发布|付款|支付|购买|下单|结账|转账|发货|退出登录|注销|关机|重启|重新启动"
-    r"|分区|不保存|不存储|放弃|格式化|卸载|还原|重置|拨打|呼叫|拉黑|举报|退订|授权|允许"
-    r"|\b(delete|remove|erase|trash|send|submit|publish|post|pay|buy|purchase|order|checkout|transfer|sign ?out|log ?out"
-    r"|shut ?down|restart|don.?t save|discard|format|uninstall|restore|reset|revert|call|block|report|unsubscribe|allow"
-    r"|authorize|empty|partition|quit)\b", re.IGNORECASE)
 # One click is not what is being asked for: questions, several steps, typing, arithmetic, changes to earlier requests.
 NOT_ONE_CLICK = re.compile(
     r"[?？，,；;。]|什么|多少|怎么|为什么|哪|几个|是不是|有没有|告诉|看看|看一下|总结|翻译|解释|介绍|检查|查一下|查找|搜一下|搜索.{2,}|搜.{2,}|找"

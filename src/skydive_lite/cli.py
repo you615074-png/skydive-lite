@@ -18,10 +18,7 @@ CONFIG = os.path.expanduser("~/.config/skydive-lite/config.toml")
 
 
 def load_profile(name: str | None) -> dict[str, Any]:
-    cfg: dict[str, Any] = {}
-    if os.path.exists(CONFIG):
-        with open(CONFIG, "rb") as f:
-            cfg = tomllib.load(f)
+    cfg = user_config()
     name = name or cfg.get("default_profile")
     if not name:
         return {}
@@ -164,29 +161,81 @@ def cmd_local(a: argparse.Namespace) -> None:
         print(f"  {name}  {size / 1e6:.0f} MB")
 
 
-def cmd_check(a: argparse.Namespace) -> None:
-    from .desktop import CuaDriver, Desktop, front_app, screen_locked
-    d = CuaDriver(permission_mode=a.permission_mode)
-    print("cua-driver:", d.bin if d.available() else "未找到（设置 SKYDIVE_CUA_APP）")
-    d.start()
+def user_config() -> dict[str, Any]:
+    if not os.path.exists(CONFIG):
+        return {}
+    with open(CONFIG, "rb") as f:
+        return tomllib.load(f)
+
+
+def make_desktop(a: argparse.Namespace, **kw: Any) -> Any:
+    """The desktop with everything this Mac allows. `[safety] protect / unprotect` in the config file adds or removes
+    apps that are never looked at or operated."""
     from . import native
-    print("daemon: ok  屏幕锁定:", "是" if screen_locked() else "否",
-          " 原生输入:", "可用" if native.available() else "不可用（终端缺少辅助功能权限，将退回 cua-driver）")
-    eyes = launch_eyes(a)
-    if eyes is not None:
-        print("常驻小程序: ok  窗口视频流:", "可用" if eyes.can_see else "不可用（缺少屏幕录制权限）",
-              " 后台点击:", "可用" if eyes.can_press else "不可用（缺少辅助功能权限）")
-    desk = Desktop(d, eyes=eyes)
+    from .desktop import PROTECTED_APPS, CuaDriver, Desktop
+    from .guard import SENSITIVE_APPS
+    rules = user_config().get("safety") or {}
+    protect = (PROTECTED_APPS | set(rules.get("protect") or [])) - (set(rules.get("unprotect") or []) - SENSITIVE_APPS)
+    desk = Desktop(CuaDriver(permission_mode=getattr(a, "permission_mode", "standard")), eyes=launch_eyes(a),
+                   protect=protect, **kw)
+    if desk.native and not native.available():
+        print("!! 启动本程序的应用没有“辅助功能”权限，不能直接点击和打字，退回 cua-driver（每次点击约 1.5 秒）。")
+    return desk
+
+
+def listen_to_hands(inbox: Any) -> Any:
+    """Esc Esc = emergency stop; also tells when the user is at the keyboard."""
+    from .live import Utterance
+    from .native import UserInput
+    hands = UserInput(on_stop=lambda: inbox.put(Utterance("停", "esc")))
+    if hands.begin():
+        print("== 急停：连按两次 Esc")
+        return hands
+    print("!! 收不到按键（缺少“辅助功能”权限），急停只能用 Ctrl+C。")
+    return None
+
+
+def ask_in_terminal(question: str) -> str | None:
+    """None when nobody can answer (not started from a terminal)."""
+    if not sys.stdin.isatty():
+        return None
     try:
-        obs = desk.observe(0)
-        f = obs.frame
-        print(f"截图: {f.capture_w}x{f.capture_h} → 发送 {f.model_w}x{f.model_h}，{len(f.jpeg) // 1024} KB")
-        print(f"前台: {obs.app} / {obs.window_title!r}，可操作元素 {len(obs.elements)} 个 {obs.note}")
-        pid, name = front_app()
-        print(f"front_app: {name} pid={pid}")
-    finally:
-        desk.close()
-        d.stop()
+        return input(f"？ {question} [y/N 或直接回答] ").strip() or "n"
+    except EOFError:
+        return None
+
+
+def cmd_check(a: argparse.Namespace) -> None:
+    from . import native
+    from .desktop import CuaDriver, front_app, screen_locked
+    from .helper.ears import Ears
+    from .live import find_whisper_model
+    from .local import why_unavailable
+    how = "系统设置 → 隐私与安全性 → {} → 打开启动本程序的应用（终端、Skydive Lite 等），再重新启动它"
+
+    def line(ok: bool, what: str, fix: str = "") -> bool:
+        print(("✓ " if ok else "✗ ") + what + ("" if ok or not fix else f"\n    怎么修：{fix}"))
+        return ok
+    can = [line(sys.platform == "darwin", "macOS"),
+           line(shutil.which("swiftc") is not None, "编译工具（视频流、后台点击、语音、菜单栏用）", "在终端运行 xcode-select --install"),
+           line(native.available(), "辅助功能权限（点击和打字）", how.format("辅助功能"))]
+    eyes = launch_eyes(a)
+    can.append(line(eyes is not None and eyes.can_see, "屏幕录制权限（看窗口）", how.format("屏幕录制")))
+    if eyes is not None:
+        eyes.close()
+    line(CuaDriver().available(), "cua-driver（可选，只在缺少权限时备用）")
+    line(why_unavailable() == "", "本地小模型（可选，口语指令更快）" + (f"：{why_unavailable()}" if why_unavailable() else ""),
+         "skydive-lite local --download")
+    line(Ears.compiled() or Ears.launch() is not None, "系统自带的中文语音识别（可选）", "macOS 26 以上；系统设置 → 键盘 → 听写，加上中文")
+    line(find_whisper_model() is not None and shutil.which("whisper-server") is not None, "whisper.cpp（可选，整句更准）",
+         "brew install whisper-cpp，再下载一个 ggml 模型文件")
+    line(shutil.which("ffmpeg") is not None, "ffmpeg（用麦克风时需要）", "brew install ffmpeg")
+    keys = [k for k, v in PRESETS.items() if v["api_key_env"] and lookup_key(v["api_key_env"])]
+    line(bool(keys), "模型的 API Key" + (f"：{', '.join(keys)}" if keys else ""),
+         "写进 ~/.config/skydive-lite/.env，例如 DEEPSEEK_API_KEY=……；名字见 skydive-lite providers")
+    print("屏幕锁定：" + ("是（解锁后才能用）" if screen_locked() else "否"), " 前台应用：", front_app()[1])
+    if not all(can):
+        raise SystemExit(1)
 
 
 def cmd_probe(a: argparse.Namespace) -> None:
@@ -200,54 +249,52 @@ def cmd_probe(a: argparse.Namespace) -> None:
 
 def cmd_run(a: argparse.Namespace) -> None:
     from .agent import Agent, RunConfig
-    from .desktop import CuaDriver, Desktop, screen_locked
+    from .desktop import screen_locked
+    from .live import Inbox
     client, prof = make_client(a)
     if screen_locked():
         raise SystemExit("屏幕已锁定，解锁后再运行。")
-    d = CuaDriver(permission_mode=a.permission_mode)
-    d.start()
-    from . import native
-    desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, with_elements=not a.no_elements,
-                   dry_run=a.dry_run, view=a.view, use_native=not a.no_native, eyes=launch_eyes(a))
-    if not a.no_native and not native.available():
-        print("!! 当前终端没有“辅助功能”权限，无法直接发送鼠标键盘事件，退回 cua-driver（每次点击约 1.5 秒）。")
+    desk = make_desktop(a, max_edge=a.max_edge, min_edge=a.min_edge, with_elements=not a.no_elements,
+                        dry_run=a.dry_run, view=a.view, use_native=not a.no_native)
     if a.view == "screen":
-        print("!! 整屏模式：屏幕上所有窗口的内容都会发送给模型服务商。")
+        print("!! 整屏模式：屏幕上除受保护应用以外，所有窗口的内容都会发送给模型服务商。")
+    inbox = Inbox()
+    hands = listen_to_hands(inbox)
     try:
         caps = get_caps(client, a, prof, 1280, 720)
         print("== " + summarize_caps(caps))
         if not caps.vision:
             print("!! 探测认为该模型不能看图；将只依赖元素编号列表（L0）。")
         cfg = RunConfig(task=a.task, max_steps=a.steps, use_tools=caps.tools, keep_images=a.keep_images,
-                        keep_frames=a.keep_frames, refine=a.refine, guard=not a.no_guard)
+                        keep_frames=a.keep_frames, refine=a.refine, guard=not a.no_guard,
+                        confirm_all=a.confirm == "all")
         if a.trace_dir:
             cfg.trace_dir = os.path.expanduser(a.trace_dir)
-        res = Agent(client, desk, caps, cfg).run()
+        agent = Agent(client, desk, caps, cfg)
+        agent.inbox, agent.ask, agent.hands = inbox, ask_in_terminal, hands
+        res = agent.run()
         u = res.usage
         print(f"== {res.status}  {res.steps} 步  {res.seconds:.1f}s  tokens in={u.input} (缓存 {u.cached}) out={u.output}")
         if res.summary:
             print("   " + res.summary)
         print("   轨迹：" + res.trace_path)
     finally:
+        if hands is not None:
+            hands.close()
         desk.close()
-        if not a.keep_daemon:
-            d.stop()
+        desk.d.stop()
 
 
 def cmd_live(a: argparse.Namespace) -> None:
-    from . import native
     from .agent import RunConfig
-    from .desktop import CuaDriver, Desktop, screen_locked
+    from .desktop import screen_locked
     from .live import Inbox, LineInput, LiveSession, Speaker, VoiceInput
     client, prof = make_client(a)
     if screen_locked():
         raise SystemExit("屏幕已锁定，解锁后再运行。")
-    d = CuaDriver(permission_mode=a.permission_mode)
-    d.start()
-    desk = Desktop(d, max_edge=a.max_edge, min_edge=a.min_edge, use_native=True, eyes=launch_eyes(a))
-    if not native.available():
-        print("!! 当前终端没有“辅助功能”权限，退回 cua-driver（慢）。")
+    desk = make_desktop(a, max_edge=a.max_edge, min_edge=a.min_edge)
     inbox, speaker = Inbox(), Speaker(enabled=not a.no_speak)
+    hands = listen_to_hands(inbox)
     sources: list = []
     stt = second = local = None
     try:
@@ -265,9 +312,10 @@ def cmd_live(a: argparse.Namespace) -> None:
 
         def make_cfg(task: str) -> RunConfig:
             return RunConfig(task=task, max_steps=a.steps, use_tools=caps.tools, keep_frames=a.keep_frames,
-                             guard=not a.no_guard)
+                             guard=not a.no_guard, confirm_all=a.confirm == "all")
         sess = LiveSession(client, desk, caps, make_cfg, inbox, speaker, fast_path=not a.no_fast,
                            sources=sources, idle_exit_s=a.idle_exit, watch=not a.no_watch, local=local)
+        sess.hands = hands
         for s in sources:
             s.start()
         recs = sess.run()
@@ -283,15 +331,12 @@ def cmd_live(a: argparse.Namespace) -> None:
         for s in sources:
             if hasattr(s, "stop"):
                 s.stop()
-        for engine in (stt, second):
+        for engine in (stt, second, local, hands):
             if engine is not None:
                 engine.close()
-        if local is not None:
-            local.close()
         speaker.stop()
         desk.close()
-        if not a.keep_daemon:
-            d.stop()
+        desk.d.stop()
 
 
 def add_model_args(p: argparse.ArgumentParser) -> None:
@@ -323,13 +368,14 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--reprobe", action="store_true", help="忽略缓存，重新做能力探测")
     p.add_argument("--keep-frames", action="store_true", help="把每步截图存进轨迹目录")
     p.add_argument("--trace-dir")
-    p.add_argument("--keep-daemon", action="store_true")
     p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
     p.add_argument("--refine", choices=["auto", "on", "off"], default="auto",
                    help="坐标点击前放大局部再定位一次：auto=仅整屏模式")
     p.add_argument("--no-native", action="store_true", help="不直接发系统输入事件，全部走 cua-driver（慢）")
     p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true", help="关闭系统弹窗/验证码/支付页面的自动停止（不建议）")
+    p.add_argument("--confirm", choices=["risky", "all"], default="risky",
+                   help="哪些动作先问你：risky=发送、删除等难以撤销的；all=每一个")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("live", help="实时会话：持续接收语音/文字指令，执行中可插话、打断")
@@ -347,11 +393,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--no-watch", action="store_true", help="关闭空闲时的后台画面采样")
     p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true")
+    p.add_argument("--confirm", choices=["risky", "all"], default="risky", help="哪些动作先问你：难以撤销的，或每一个")
     p.add_argument("--steps", type=int, default=20)
     p.add_argument("--max-edge", type=int, default=1280)
     p.add_argument("--min-edge", type=int, default=768)
     p.add_argument("--keep-frames", action="store_true")
-    p.add_argument("--keep-daemon", action="store_true")
     p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
     p.set_defaults(fn=cmd_live)
 

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import coords, native
+from .guard import SENSITIVE_APPS
 from .helper import Eyes, HelperError
 from .imaging import changed_pixels, crop_png, model_size, png_size, thumbnail, to_model_jpeg
 from .types import Action, Capabilities, Element, Frame, Observation, Target
@@ -29,7 +30,8 @@ ACTIONABLE_ROLES = {
 # Apps the agent never looks at or operates: the ones the user drives the agent from (their chat, terminal,
 # editor). In a live session the user often switches back to these while the agent works; acting on "whatever
 # is in front" would then click into the user's own conversation.
-PROTECTED_APPS = {"Claude", "Terminal", "终端", "iTerm2", "Code", "Visual Studio Code", "Cursor", "Ghostty", "Warp",
+PROTECTED_APPS = SENSITIVE_APPS | {
+                  "Claude", "Terminal", "终端", "iTerm2", "Code", "Visual Studio Code", "Cursor", "Ghostty", "Warp",
                   "WezTerm", "kitty", "Alacritty", "Codex", "ChatGPT"}
 SKIP_APPS = {"Cua Driver", "CuaDriver", "Window Server", "Dock", "CursorUIViewService", "universalAccessAuthWarn",
              "Control Center", "Notification Center", "SystemUIServer", "Spotlight", "TextInputMenuAgent"}
@@ -56,7 +58,10 @@ class DriverError(RuntimeError):
 
 
 class CuaDriver:
-    """Owns a private cua-driver daemon reached over a unix socket."""
+    """Owns a private cua-driver daemon reached over a unix socket.
+
+    Only a fallback: with the Accessibility and Screen Recording permissions everything is done by native.py and the
+    helper, and cua-driver need not be installed. It is started by the first call that needs it."""
 
     def __init__(self, app_path: str | None = None, socket: str | None = None, permission_mode: str = "standard"):
         self.app = os.path.expanduser(app_path or os.environ.get("SKYDIVE_CUA_APP", DEFAULT_APP))
@@ -64,6 +69,7 @@ class CuaDriver:
         self.socket = socket or os.path.join(STATE_DIR, "cua.sock")
         self.permission_mode = permission_mode
         self.session = "skydive-lite"
+        self.started = False
 
     def available(self) -> bool:
         return os.access(self.bin, os.X_OK)
@@ -76,9 +82,13 @@ class CuaDriver:
         return p.returncode == 0
 
     def start(self) -> None:
+        if self.started:
+            return
         if not self.available():
-            raise DriverError(f"cua-driver not found at {self.bin} (set SKYDIVE_CUA_APP)")
+            raise DriverError("缺少权限，也没有安装备用的 cua-driver。请在 系统设置 → 隐私与安全性 里，给启动本程序的应用"
+                              "打开“辅助功能”和“屏幕录制”，然后重新启动它")
         if self.running():
+            self.started = True
             return
         os.makedirs(os.path.dirname(self.socket), exist_ok=True)
         # Launch through LaunchServices so macOS attributes TCC grants to com.trycua.driver, not to the terminal.
@@ -87,17 +97,22 @@ class CuaDriver:
         subprocess.run(args, capture_output=True, timeout=30)
         for _ in range(60):
             if self.running():
+                self.started = True
                 return
             time.sleep(0.2)
         raise DriverError("cua-driver daemon did not start; run `cua-driver permissions grant` once and retry")
 
     def stop(self) -> None:
+        if not self.started:
+            return
+        self.started = False
         try:
             subprocess.run([self.bin, "stop", "--socket", self.socket], capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
     def call(self, tool: str, args: dict[str, Any] | None = None, timeout: float = 60) -> dict[str, Any]:
+        self.start()
         args = dict(args or {})
         p = subprocess.run([self.bin, "call", tool, "--socket", self.socket, "--json", json.dumps(args)],
                            capture_output=True, text=True, timeout=timeout)
@@ -185,6 +200,8 @@ class Desktop:
     """
 
     protect: set[str] = PROTECTED_APPS
+    hidden: frozenset[str] = frozenset(SENSITIVE_APPS | {"Skydive Lite"})     # never in a picture of the whole screen
+    overlay: Any = None
     eyes: Eyes | None = None
     _worked: set[int] | frozenset[int] = frozenset()
 
@@ -201,6 +218,7 @@ class Desktop:
         self._restarts = 0
         self._front_pid: int | None = None
         self.protect = PROTECTED_APPS if protect is None else protect
+        self.hidden = frozenset(self.protect | {"Skydive Lite"})
         self.native = use_native
         self.max_edge, self.min_edge = max_edge, min_edge
         self.with_elements = with_elements
@@ -214,6 +232,7 @@ class Desktop:
         self._patient = False
         self._acted = False              # an action ran since the last look
         self._pool = ThreadPoolExecutor(max_workers=1)
+        self.overlay: Any = None         # draws on the screen where we act or point (helper/panel.py)
         self.points_w = 0.0     # logical width of the main display, in points
         self.screen_px = (0, 0)  # full capture size in pixels
         self.scale = 1.0
@@ -229,6 +248,7 @@ class Desktop:
     # ------------------------------------------------------------- observe
     def _capture(self) -> tuple[str, int, int]:
         """Full-screen PNG in capture pixels. Returns (path, width, height)."""
+        self.d.start()
         self._hide_agent_cursor()
         png = os.path.join(self._tmp, "desk.png")
         if os.path.exists(png):
@@ -261,7 +281,7 @@ class Desktop:
         return None
 
     def _hide_agent_cursor(self) -> None:
-        if not self._cursor_hidden:
+        if self.d.started and not self._cursor_hidden:
             # cua-driver draws a labelled agent cursor; it lands in screenshots and hides buttons from the model
             try:
                 self.d.call("set_agent_cursor_enabled", {"session": self.d.session, "enabled": False})
@@ -273,7 +293,7 @@ class Desktop:
         """Capture the screen; if region_pts (window bounds in points) is given, crop to it."""
         if self.native and native.capture_available():
             self._hide_agent_cursor()
-            shot = native.capture()
+            shot = native.capture(self.hidden)
             if shot is not None:
                 if self._shot is not None:
                     self._shot.close()
@@ -615,7 +635,10 @@ class Desktop:
         is_bundle = re.fullmatch(r"[\w-]+(\.[\w-]+){2,}", name) is not None
         p = subprocess.run(["open", "-b" if is_bundle else "-a", name], capture_output=True, text=True, timeout=30)
         if p.returncode != 0:
-            r = self.d.call("launch_app", {"bundle_id": name} if is_bundle else {"name": name}, timeout=30)
+            try:
+                r = self.d.call("launch_app", {"bundle_id": name} if is_bundle else {"name": name}, timeout=30)
+            except DriverError:
+                r = {}
             if not r.get("pid"):
                 return {"ok": False, "error": f"找不到应用 {name!r}：{(p.stderr or '').strip()[:150]}"}
             try:
@@ -667,7 +690,7 @@ class Desktop:
         if not self.protect or self.dry_run:
             return None
         if a.kind == "open_app" and (a.text or "") in self.protect:
-            return {"ok": False, "error": f"「{a.text}」是用户自己在用的应用，受保护，不能操作"}
+            return {"ok": False, "error": f"「{a.text}」受保护（用户自己在用，或里面有密码），不能操作"}
         pts: list[tuple[int, int]] = []
         for t in (a.target, a.target2):
             if t is not None:
@@ -685,17 +708,30 @@ class Desktop:
                                              "请先用 open_app 切到要操作的应用。"}
         return None
 
-    def _press(self, a: Action, obs: Observation) -> dict[str, Any] | None:
-        """Press a control through the accessibility API. None: not possible here, use the mouse."""
+    @staticmethod
+    def _key_of(el: Element) -> tuple[Any, ...]:
+        return (el.pid, el.role, el.label, tuple(round(v) for v in el.frame))
+
+    def _pressable(self, a: Action, obs: Observation) -> Element | None:
+        """The control, if it can be pressed through the accessibility API (needs neither mouse nor focus)."""
         el = obs.element(a.target.element) if a.target is not None and a.target.is_element else None  # type: ignore[arg-type]
         if (el is None or self.eyes is None or not self.eyes.can_press or self.dry_run or el.role not in PRESS_ROLES
-                or not (el.token or "").startswith("e") or not el.enabled):
+                or not (el.token or "").startswith("e") or not el.enabled or self._key_of(el) in self._deaf):
             return None
-        if not obs.in_front and el.pid not in self._worked:
-            return None            # a window the user has not asked us to work in: never press it unseen
-        key = (el.pid, el.role, el.label, tuple(round(v) for v in el.frame))
-        if key in self._deaf:
+        # a window the user has not asked us to work in: never press it unseen
+        return el if obs.in_front or el.pid in self._worked else None
+
+    def uses_hands(self, a: Action, obs: Observation) -> bool:
+        """Would this action move the mouse or type, i.e. get in the way of a user who is doing so?"""
+        return a.kind not in ("wait", "point", "ask_user", "done", "fail") and not (
+            a.kind == "click" and self._pressable(a, obs) is not None)
+
+    def _press(self, a: Action, obs: Observation) -> dict[str, Any] | None:
+        """Press a control through the accessibility API. None: not possible here, use the mouse."""
+        el = self._pressable(a, obs)
+        if el is None:
             return None
+        key = self._key_of(el)
         desc = f'#{el.idx} {el.role[2:]} "{el.label}"'
         try:
             r = self.eyes.press(el.token or "")
@@ -714,18 +750,22 @@ class Desktop:
         r = self._press(a, obs) if a.kind == "click" else None
         if r is None:
             r = self._act(a, obs, caps)
-        if r.get("ok") and obs.in_front and obs.pid and a.kind not in ("done", "fail", "wait", "open_app"):
+        if r.get("ok") and obs.in_front and obs.pid and a.kind not in ("done", "fail", "wait", "open_app", "point"):
             self._worked.add(obs.pid)
         return r
 
     def _act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
-        if a.kind not in ("done", "fail", "wait") and (blocked := self._blocked(a, obs, caps)) is not None:
+        if a.kind not in ("done", "fail", "wait", "point") and (blocked := self._blocked(a, obs, caps)) is not None:
             return blocked
         desk = {"kind": "desktop", "display_id": "primary"}
         s = self.d.session
         fast = self.native and native.available()
         if a.kind in ("done", "fail"):
             return {"ok": True}
+        if a.kind == "point":
+            x, y, desc = self.resolve(a.target, obs, caps)       # type: ignore[arg-type]
+            shown = self.overlay is not None and self.overlay.point(*self._pt(x, y), a.text or "")
+            return {"ok": True, "target": desc + ("，已在屏幕上圈出来" if shown else "，请在 done 里用文字说清楚位置")}
         if a.kind == "wait":
             time.sleep(min(10.0, (a.amount or 1000) / 1000))
             return {"ok": True}
@@ -802,8 +842,12 @@ class Desktop:
                 return {"ok": True, "dry_run": f"type {a.text!r}"}
             if a.target is not None:
                 time.sleep(0.12)
-            r = _checked(self.d.call("type_text", {"text": a.text or "", "scope": "desktop",
-                                                   "delivery_mode": "foreground", "session": s}))
+            if fast:
+                native.type_text(a.text or "")
+                r = {"ok": True}
+            else:
+                r = _checked(self.d.call("type_text", {"text": a.text or "", "scope": "desktop",
+                                                       "delivery_mode": "foreground", "session": s}))
             if not r["ok"]:
                 return {**r, "target": desc}
             if a.submit:

@@ -50,6 +50,10 @@ TOOL_SPECS: list[dict[str, Any]] = [
         "to_element": {"type": "integer"}, "to_x": {"type": "number"}, "to_y": {"type": "number"}}),
     _fn("open_app", "打开或切换到一个应用（应用名或 bundle id）。", {"name": {"type": "string"}}, ["name"]),
     _fn("wait", "等待界面加载。", {"ms": {"type": "integer"}}, ["ms"]),
+    _fn("point", "只在屏幕上指出一个位置给用户看，不点击。用户问“在哪里”“怎么弄”时用。", {**_TARGET_PROPS,
+        "text": {"type": "string", "description": "显示在旁边的一句说明"}}),
+    _fn("ask_user", "任务里缺了只有用户知道的信息（发给谁、选哪一个）时，问用户一个问题并等待回答。能自己从屏幕上找到的不要问。",
+        {"question": {"type": "string"}}, ["question"]),
     _fn("done", "任务完成，给出结果摘要。", {"summary": {"type": "string"}}, ["summary"]),
     _fn("fail", "任务无法完成，说明原因。", {"reason": {"type": "string"}}, ["reason"]),
 ]
@@ -141,6 +145,16 @@ def decode_tool_call(name: str, args: dict[str, Any] | str, call_id: str | None 
         if not name_:
             raise DecodeError("open_app needs name")
         return Action("open_app", text=str(name_), call_id=call_id)
+    if n == "point":
+        t = _target(args)
+        if t is None:
+            raise DecodeError("point needs element or x,y")
+        return Action("point", target=t, text=str(args.get("text") or ""), call_id=call_id)
+    if n in ("ask_user", "ask"):
+        q = args.get("question") or args.get("text")
+        if not q:
+            raise DecodeError("ask_user needs question")
+        return Action("ask_user", text=str(q), call_id=call_id)
     if n == "wait":
         return Action("wait", amount=int(args.get("ms") or 1000), call_id=call_id)
     if n == "done":
@@ -162,6 +176,8 @@ LINE_PROTOCOL_HELP = """每行一条命令，只写命令本身：
   drag #4 -> @800,200  拖拽
   open "Safari"        打开/切换应用
   wait 1000            等待毫秒
+  point #12 "点这里"    只指给用户看，不点击
+  ask "发给哪个张伟？"   缺少只有用户知道的信息时提问
   done "结果摘要"       任务完成
   fail "原因"           无法完成"""
 
@@ -203,6 +219,8 @@ _KEY = re.compile(r"^(?:key|press|hotkey)\s+(?P<combo>\S+)\s*$", re.IGNORECASE)
 _SCROLL = re.compile(r"^scroll(?:\s+" + _tgt_re("a") + r")?\s+(?P<dir>up|down|left|right)(?:\s+(?P<n>\d+))?\s*$", re.IGNORECASE)
 _DRAG = re.compile(r"^drag\s+" + _tgt_re("a") + r"\s*(?:->|→|to)\s*" + _tgt_re("b") + r"\s*$", re.IGNORECASE)
 _OPEN = re.compile(r"^(?:open|open_app|launch)\s+(?P<rest>.+)$", re.IGNORECASE)
+_POINT = re.compile(r"^point\s+" + _tgt_re("a") + r"(?:\s+(?P<rest>.+))?$", re.IGNORECASE)
+_ASK = re.compile(r"^(?:ask|ask_user)\s+(?P<rest>.+)$", re.IGNORECASE)
 _WAIT = re.compile(r"^wait\s+(?P<n>\d+)\s*(?:ms)?\s*$", re.IGNORECASE)
 _END = re.compile(r"^(?P<k>done|fail)(?:\s+(?P<rest>.*))?$", re.IGNORECASE)
 # function-call style some VLMs emit: click(640, 300) / click(#12) / click(start_box='(640,300)')
@@ -263,6 +281,10 @@ def decode_line(line: str) -> Action | None:
     if m := _OPEN.match(s):
         name, _ = _string_arg(m.group("rest"))
         return Action("open_app", text=name.strip())
+    if m := _POINT.match(s):
+        return Action("point", target=_mk_target(m, "a"), text=_string_arg(m.group("rest") or "")[0])
+    if m := _ASK.match(s):
+        return Action("ask_user", text=_string_arg(m.group("rest"))[0])
     if m := _WAIT.match(s):
         return Action("wait", amount=int(m.group("n")))
     if m := _END.match(s):
@@ -280,7 +302,7 @@ def decode_text(text: str) -> tuple[list[Action], list[str]]:
     actions: list[Action] = []
     bad: list[str] = []
     cmd_word = re.compile(r"^(click|double_click|right_click|tap|type|key|press|hotkey|scroll|drag|open|open_app|"
-                          r"launch|wait|done|fail)\b", re.IGNORECASE)
+                          r"launch|wait|point|ask|ask_user|done|fail)\b", re.IGNORECASE)
     for raw in body.splitlines():
         a = decode_line(raw)
         if a is not None:

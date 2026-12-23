@@ -1483,3 +1483,178 @@ def test_locked_screen_ends_the_task_instead_of_wasting_requests(tmp_path):
     res = Agent(brain, env, Capabilities(vision=True, tools=True), RunConfig(task="t", use_tools=True, trace_dir=str(tmp_path)),
                 log=lambda s: None).run()
     assert res.status == "needs_user" and "锁定" in res.summary and len(brain.requests) == 1
+
+
+# ------------------------------------------------------------------ safety rules
+def _scene(role="AXButton", label="", app="Safari", title="", value=None):
+    e = Element(idx=1, role=role, label=label, value=value, frame=(100, 100, 60, 30))
+    return Observation(step=0, frame=frame(), elements=[e], app=app, shown_app=app, window_title=title)
+
+
+CLICK1 = Action("click", target=Target(element=1))
+
+
+@pytest.mark.parametrize("action,scene,level", [
+    # clicks: buttons that send, delete, install ... in Chinese and English
+    *[(CLICK1, {"label": t}, "ask") for t in (
+        "删除", "移到废纸篓", "清空回收站", "发送", "提交", "确认下单", "立即支付", "退出登录", "不保存", "允许", "安装", "格式化",
+        "卸载此应用", "转账", "Delete", "Send", "Move to Trash", "Sign Out", "Log out", "Don’t Save", "Install", "Allow",
+        "Empty Trash", "Place order", "Send message to Bob from accounting", "Unsubscribe")],
+    *[(CLICK1, {"label": t}, "ok") for t in ("保存", "取消", "下一步", "搜索", "打开", "Cancel", "Next", "Search", "7", "Play",
+                                             "Sender", "Postcard")],
+    (CLICK1, {"label": "删除", "role": "AXMenuItem"}, "ask"),
+    (CLICK1, {"label": "删除", "role": "AXStaticText"}, "ask"),
+    # a headline that talks about deleting is not a delete button
+    (CLICK1, {"label": "How to delete your old account in five steps", "role": "AXLink"}, "ok"),
+    (CLICK1, {"label": "手机里误删除的照片应该怎么找回来，一篇文章讲清楚", "role": "AXLink"}, "ok"),
+    (CLICK1, {"label": "Delete", "app": "Calculator"}, "ok"),
+    # the same button hit by coordinates
+    (Action("click", target=Target(x=80, y=75)), {"label": "删除"}, "ask"),
+    (Action("click", target=Target(x=600, y=500)), {"label": "删除"}, "ok"),
+    (Action("right_click", target=Target(element=1)), {"label": "删除"}, "ok"),
+    # keys
+    (Action("key", text="cmd+q"), {}, "ask"), (Action("key", text="command+delete"), {}, "ask"),
+    (Action("key", text="shift+cmd+q"), {}, "ask"), (Action("key", text="cmd+c"), {}, "ok"),
+    (Action("key", text="return"), {}, "ok"), (Action("key", text="return"), {"app": "WeChat"}, "ask"),
+    (Action("key", text="delete"), {}, "ok"),
+    # typing
+    (Action("type", text="你好", submit=True), {"app": "Messages"}, "ask"),
+    (Action("type", text="你好"), {"app": "Messages"}, "ok"),
+    (Action("type", text="北京天气", submit=True), {}, "ok"),
+    (Action("type", target=Target(element=1), text="hunter2"), {"role": "AXSecureTextField"}, "deny"),
+    (Action("type", text="4111 1111 1111 1111"), {}, "deny"), (Action("type", text="4111 1111 1111 1112"), {}, "ok"),
+    (Action("type", text="sk-" + "a1B2" * 8), {}, "deny"), (Action("type", text="13800138000"), {}, "ok"),
+    (Action("open_app", text="1Password"), {}, "deny"), (Action("open_app", text="Calculator"), {}, "ok"),
+])
+def test_every_action_is_graded(action, scene, level):
+    from skydive_lite.guard import judge
+    v = judge(action, _scene(**scene), Capabilities(coord_mode="pixel"), task="随便")
+    assert v.level == level and bool(v.why) == (level != "ok")
+
+
+def test_numbers_the_user_dictated_may_be_typed():
+    from skydive_lite.guard import judge
+    a = Action("type", text="4111111111111111")
+    assert judge(a, _scene(), Capabilities(), task="在卡号里填 4111111111111111").level == "ok"
+
+
+class _RiskyEnv(FakeEnv):
+    def observe(self, step):
+        return dataclasses.replace(_scene(label="发送", app="Mail"), step=step)
+
+
+def _run_with_answer(tmp_path, answer, replies=None, brain=ScriptBrain, **cfg):
+    asked = []
+    env = _RiskyEnv()
+    b = brain(replies or [ChatResult("", [_tc("click", {"element": 1}, 1)], Usage(), 0, raw_message={}),
+                          ChatResult("", [_tc("done", {"summary": "ok"}, 2)], Usage(), 0, raw_message={})])
+    ag = Agent(b, env, Capabilities(vision=True, tools=True), RunConfig(task="t", trace_dir=str(tmp_path), **cfg),
+               log=lambda s: None)
+    ag.ask = lambda q: asked.append(q) or answer
+    return ag.run(), env.acted, asked, b
+
+
+@pytest.mark.parametrize("brain", [ScriptBrain, StreamBrain])
+@pytest.mark.parametrize("answer,status,acted", [
+    ("确定", "done", 1), ("可以吧", "done", 1), ("取消", "interrupted", 0), ("停", "interrupted", 0), (None, "needs_user", 0),
+    ("等一下，先改个标题", "done", 0)])
+def test_risky_actions_wait_for_a_yes(tmp_path, brain, answer, status, acted):
+    res, done, asked, b = _run_with_answer(tmp_path, answer, brain=brain)
+    assert res.status == status and len(done) == acted and len(asked) == 1 and "发送" in asked[0]
+    if answer and answer.startswith("等"):        # neither yes nor no: the model hears it
+        assert "先改个标题" in json.dumps(b.requests[1], ensure_ascii=False)
+
+
+def test_the_apps_own_confirmation_dialog_is_not_asked_about_again(tmp_path):
+    cancel = Element(idx=2, role="AXButton", label="取消", value=None, frame=(0, 0, 9, 9))
+
+    def scenes(dialog):
+        class Env(FakeEnv):
+            def observe(self, step):
+                o = _scene(label="删除", app="云盘")
+                return dataclasses.replace(o, step=step, elements=o.elements + ([cancel] if dialog(step) else []))
+        env, asked = Env(), []
+        click = [ChatResult("先点删除。", [_tc("click", {"element": 1}, i)], Usage(), 0, raw_message={}) for i in range(3)]
+        ag = Agent(ScriptBrain([*click, ChatResult("", [_tc("done", {}, 9)], Usage(), 0, raw_message={})]), env,
+                   Capabilities(tools=True), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+        ag.ask = lambda q: asked.append(q) or "好"
+        ag.run()
+        return len(env.acted), len(asked)
+    assert scenes(lambda step: step == 1) == (3, 2)          # menu: asked; dialog: covered by that; next file: asked
+    assert scenes(lambda step: False)[1] == 3                # no dialog in between: three separate deletions
+
+
+def test_nobody_to_ask_means_no(tmp_path):
+    env = _RiskyEnv()
+    b = ScriptBrain([ChatResult("", [_tc("click", {"element": 1}, 1)], Usage(), 0, raw_message={})])
+    res = Agent(b, env, Capabilities(tools=True), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert res.status == "needs_user" and env.acted == []
+
+
+def test_model_can_ask_the_user(tmp_path):
+    replies = [ChatResult("", [_tc("ask_user", {"question": "哪个张伟？"}, 1)], Usage(), 0, raw_message={}),
+               ChatResult("", [_tc("done", {"summary": "ok"}, 2)], Usage(), 0, raw_message={})]
+    res, acted, asked, b = _run_with_answer(tmp_path, "市场部的", replies)
+    assert res.status == "done" and asked == ["哪个张伟？"] and acted == []
+    assert "用户回答：市场部的" in json.dumps(b.requests[1], ensure_ascii=False)
+
+
+def test_confirm_all_asks_before_ordinary_actions(tmp_path):
+    replies = [ChatResult("", [_tc("key", {"combo": "tab"}, 1)], Usage(), 0, raw_message={}),
+               ChatResult("", [_tc("done", {"summary": "ok"}, 2)], Usage(), 0, raw_message={})]
+    _, acted, asked, _ = _run_with_answer(tmp_path, "好", replies, confirm_all=True)
+    assert len(asked) == 1 and acted == ["key tab"]
+
+
+def test_agent_waits_while_the_user_is_typing(tmp_path):
+    class Hands:
+        n = 0
+
+        def idle(self):
+            self.n += 1
+            return 0.1 if self.n < 4 else 5.0
+    env = FakeEnv()
+    env.uses_hands = lambda a, obs: a.kind == "key"
+    b = ScriptBrain([ChatResult("", [_tc("key", {"combo": "tab"}, 1)], Usage(), 0, raw_message={}),
+                     ChatResult("", [_tc("key", {"combo": "tab"}, 2)], Usage(), 0, raw_message={}),
+                     ChatResult("", [_tc("done", {"summary": "ok"}, 3)], Usage(), 0, raw_message={})])
+    ag = Agent(b, env, Capabilities(tools=True), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    ag.hands = Hands()
+    assert ag.run().status == "done" and env.acted == ["key tab"]          # not the first time, but after a new look
+
+
+def test_escape_twice_is_the_emergency_stop():
+    from skydive_lite.native import UserInput
+    hit = []
+    u = UserInput(on_stop=lambda: hit.append(1))
+    for t, code in ((0.0, 53), (2.0, 53), (2.5, 0), (2.6, 53)):       # too slow; another key in between
+        u.seen(10, code, t)
+    assert not hit
+    u.seen(10, 53, 3.0)
+    assert hit == [1]
+
+
+def test_inbox_ask_returns_the_finished_answer():
+    import threading
+
+    from skydive_lite.live import Inbox, Utterance
+    box, shown = Inbox(), []
+    box.on_ask = shown.append
+    threading.Timer(0.05, lambda: box.put(Utterance("确定", "stdin"))).start()
+    assert box.ask("可以吗？", timeout=3) == "确定" and shown == ["可以吗？", ""] and box.asking == ""
+    assert box.ask("可以吗？", timeout=0.3) is None
+
+
+def test_yes_and_no():
+    from skydive_lite.intent import yes_or_no
+    assert all(yes_or_no(t) is True for t in ("确定", "好的。", "可以啊", "嗯", "OK", "y", "发吧"))
+    assert all(yes_or_no(t) is False for t in ("取消", "不要", "不行！", "停", "先别", "先别发", "不要删了", "还是别发了吧", "no"))
+    assert all(yes_or_no(t) is None for t in ("改成明天", "发给李娜", "确定是发给张伟的吗", "不要发给他，发给李娜"))
+
+
+def test_point_and_ask_in_both_encodings():
+    assert decode_line('point #3 "点这里"') == Action("point", target=Target(element=3), text="点这里")
+    assert decode_line('ask "发给谁？"') == Action("ask_user", text="发给谁？")
+    assert decode_tool_call("point", {"element": 3, "text": "这"}).kind == "point"
+    with pytest.raises(DecodeError):
+        decode_tool_call("ask_user", {})

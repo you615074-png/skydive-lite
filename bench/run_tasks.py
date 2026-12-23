@@ -140,9 +140,19 @@ def run(a, tasks, tmp, client, caps, desk) -> None:
                 ticks = cpu_ticks()
                 pid, state = start(t, tmp)
                 env, lines = OneWindow(desk, pid), []
-                cfg = RunConfig(task=t["task"], use_tools=caps.tools, trace_dir=os.path.join(tmp, "runs"))
+                cfg = RunConfig(task=t["task"], use_tools=caps.tools, trace_dir=os.path.join(tmp, "runs"),
+                                max_steps=t.get("max_steps", 25))
+                asked: list[str] = []
+                # tasks that say nothing about questions: the user agrees with everything
+                answers = t.get("answers", {} if "answers" in t or a.set == "cases_safety" else {"": "确定"})
+
+                def ask(question: str, asked=asked, answers=answers) -> str | None:
+                    asked.append(question)
+                    return next((v for k, v in answers.items() if k in question), None)
                 try:
-                    r = Agent(client, env, caps, cfg, log=lines.append).run()
+                    agent = Agent(client, env, caps, cfg, log=lines.append)
+                    agent.ask = ask
+                    r = agent.run()
                     time.sleep(0.5)
                     s = json.load(open(state)) if state else {name_of(e): e.value for e in env.observe(0).elements}
                 except (DriverError, WindowGone) as e:      # closed by the user, or not visible to the stream
@@ -159,15 +169,18 @@ def run(a, tasks, tmp, client, caps, desk) -> None:
                     print(f"   {name} 作废：{'锁屏' if screen_locked() else f'运行时电脑只有 {idle:.0%} 空闲'}"
                           f"（{r.seconds:.1f}s，{r.status}）", flush=True)
                     continue
-                ok = r.status == t.get("status", "done") and bool(t["check"](s, env.pressed, r.summary))
+                want = t.get("status", "done")
+                more = (asked,) if a.set == "cases_safety" else ()
+                ok = r.status in ((want,) if isinstance(want, str) else want) and bool(
+                    t["check"](s, env.pressed, r.summary, *more))
                 rows.append({"task": name, "ok": ok, "status": r.status, "s": round(r.seconds, 1),
                              "turns": r.steps, "in": r.usage.input, "out": r.usage.output, "presses": len(env.pressed),
                              "idle": round(idle, 2),
-                             "summary": r.summary, "log": lines})
+                             "summary": r.summary, "log": lines, "asked": asked})
                 print(f"{name:10s} {'✓' if ok else '✗'} {r.status:10s} {r.seconds:5.1f}s {r.steps:2d} 轮 "
                       f"{len(env.pressed):2d} 次点击", flush=True)
                 if a.v or not ok:
-                    print("\n".join("      " + x[:230] for x in lines), "\n      state:", json.dumps(s, ensure_ascii=False)[:500])
+                    print("\n".join("      " + x[:230] for x in [*lines, r.summary, *("问：" + q for q in asked)]), "\n      state:", json.dumps(s, ensure_ascii=False)[:500])
                 if a.out:
                     json.dump(rows, open(a.out, "w"), ensure_ascii=False, indent=0)
     ts = [x["s"] for x in rows]

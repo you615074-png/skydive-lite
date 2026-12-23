@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
+import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 _ok = sys.platform == "darwin"
@@ -57,6 +61,20 @@ if _ok:
     _cg.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
     _cg.CGRectMakeWithDictionaryRepresentation.restype = ctypes.c_bool
     _cg.CGRectMakeWithDictionaryRepresentation.argtypes = [_VP, ctypes.POINTER(_Rect)]
+    _cg.CGEventKeyboardSetUnicodeString.argtypes = [_VP, ctypes.c_ulong, _VP]
+    _cg.CGEventKeyboardSetUnicodeString.restype = None
+    _cg.CGEventGetIntegerValueField.restype = ctypes.c_int64
+    _cg.CGEventGetIntegerValueField.argtypes = [_VP, ctypes.c_uint32]
+    _cg.CGEventTapEnable.argtypes = [_VP, ctypes.c_bool]
+    _cf.CFMachPortCreateRunLoopSource.restype = _VP
+    _cf.CFMachPortCreateRunLoopSource.argtypes = [_VP, _VP, ctypes.c_long]
+    _cf.CFMachPortInvalidate.argtypes = [_VP]
+    _cf.CFRunLoopGetCurrent.restype = _VP
+    _cf.CFRunLoopAddSource.argtypes = [_VP, _VP, _VP]
+    _cf.CFRunLoopStop.argtypes = [_VP]
+    _cf.CFArrayCreateMutable.restype = _VP
+    _cf.CFArrayCreateMutable.argtypes = [_VP, ctypes.c_long, _VP]
+    _cf.CFArrayAppendValue.argtypes = [_VP, _VP]
     _cf.CFRelease.argtypes = [_VP]
     _cf.CFArrayGetCount.restype = ctypes.c_long
     _cf.CFArrayGetCount.argtypes = [_VP]
@@ -211,6 +229,109 @@ def key(combo: str) -> None:
         _cg.CGEventSetFlags(ev, flags)
         _post(ev)
         time.sleep(0.008)
+
+
+def type_text(text: str) -> None:
+    """Type into whatever has the keyboard focus. The characters travel with the key events, so the keyboard layout
+    does not matter."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    for i, line in enumerate(lines):
+        if i:
+            key("shift+return")                       # a new line, not "send"
+        raw = line.encode("utf-16-le")
+        n = 0
+        while n < len(raw):
+            end = min(n + 32, len(raw))               # macOS drops everything after ~20 characters of one event
+            if end < len(raw) and 0xD8 <= raw[end - 1] <= 0xDB:
+                end -= 2                              # keep both halves of an emoji together
+            chunk = raw[n:end]
+            for down in (True, False):
+                ev = _cg.CGEventCreateKeyboardEvent(None, 0, down)
+                _cg.CGEventSetFlags(ev, 0)
+                _cg.CGEventKeyboardSetUnicodeString(ev, len(chunk) // 2, chunk)
+                _post(ev)
+                time.sleep(0.004)
+            n = end
+
+
+# ------------------------------------------------------------------ the user's own keyboard and mouse
+_TAP = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p)
+_SOURCE_PID, _KEYCODE, _KEYDOWN = 41, 9, 10
+
+
+class UserInput(threading.Thread):
+    """Notices that the user is using keyboard or mouse: Esc twice within a second is the emergency stop, and while
+    they are busy the agent keeps its hands off. Only "was it Esc?" and the time are looked at; nothing is kept."""
+
+    def __init__(self, on_stop: Callable[[], None]):
+        super().__init__(daemon=True)
+        self.on_stop = on_stop
+        self.last = 0.0                     # time.monotonic() of the user's last key press, click or scroll
+        self.ok = False
+        self._esc = -1e9
+        self._ready = threading.Event()
+        self._loop: int | None = None
+        self._ours: dict[int, bool] = {0: False, os.getpid(): True}
+
+    def idle(self) -> float:
+        return time.monotonic() - self.last
+
+    def begin(self) -> bool:
+        """Start listening. False: macOS does not allow it (no Accessibility / Input Monitoring permission)."""
+        if not _ok:
+            return False
+        self.start()
+        self._ready.wait(2.0)
+        return self.ok
+
+    def close(self) -> None:
+        if self._loop:
+            _cf.CFRunLoopStop(self._loop)
+
+    def _is_ours(self, pid: int) -> bool:
+        if pid not in self._ours:           # cua-driver types on our behalf
+            p = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True)
+            self._ours[pid] = "cua-driver" in p.stdout
+        return self._ours[pid]
+
+    def seen(self, kind: int, keycode: int, now: float) -> None:
+        self.last = now
+        if kind != _KEYDOWN:
+            return
+        if keycode == KEYCODES["escape"]:
+            if now - self._esc <= 1.0:
+                self._esc = -1e9
+                self.on_stop()
+            else:
+                self._esc = now
+        else:
+            self._esc = -1e9
+
+    def run(self) -> None:
+        def heard(_: Any, kind: int, ev: int, __: Any) -> int:
+            if kind >= 0xFFFFFFFE:                  # macOS switched the tap off (we were too slow): on again
+                _cg.CGEventTapEnable(tap, True)
+            elif not self._is_ours(_cg.CGEventGetIntegerValueField(ev, _SOURCE_PID)):
+                self.seen(kind, _cg.CGEventGetIntegerValueField(ev, _KEYCODE) if kind == _KEYDOWN else -1,
+                          time.monotonic())
+            return ev
+        call = _TAP(heard)
+        make = _cg.CGEventTapCreate
+        make.restype = _VP
+        make.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, _TAP, _VP]
+        # session tap, listen only: left/right mouse down, key down, scroll
+        tap = make(1, 1, 1, 1 << _LDOWN | 1 << _RDOWN | 1 << _KEYDOWN | 1 << 22, call, None)
+        if tap:
+            src = _cf.CFMachPortCreateRunLoopSource(None, tap, 0)
+            self._loop = _cf.CFRunLoopGetCurrent()
+            _cf.CFRunLoopAddSource(self._loop, src, _VP.in_dll(_cf, "kCFRunLoopCommonModes"))
+            self.ok = True
+        self._ready.set()
+        if tap:
+            _cf.CFRunLoopRun()
+            _cf.CFMachPortInvalidate(tap)
+            _cf.CFRelease(src)
+            _cf.CFRelease(tap)
 
 
 # ------------------------------------------------------------------ windows
@@ -433,12 +554,33 @@ def capture_available() -> bool:
     return _ok and _io is not None
 
 
-def capture() -> Shot | None:
-    """Capture the main display in pixels. None if capture is not possible."""
+def capture(without: set[str] | frozenset[str] = frozenset()) -> Shot | None:
+    """Capture the main display in pixels, leaving out the windows of the apps in `without`. None if not possible."""
     if not capture_available():
         return None
+    if without and any(w["app_name"] in without for w in windows_front_to_back()):
+        return _capture_without(without)
     img = _cg.CGDisplayCreateImage(_cg.CGMainDisplayID())
     return Shot(img) if img else None
+
+
+def _capture_without(apps: set[str] | frozenset[str]) -> Shot | None:
+    fn = getattr(_cg, "CGWindowListCreateImageFromArray", None)
+    infos = _cg.CGWindowListCopyWindowInfo(1, 0) if fn is not None else None      # on-screen windows and the desktop
+    if fn is None or not infos:
+        return None
+    fn.restype, fn.argtypes = _VP, [_Rect, _VP, ctypes.c_uint32]
+    ids = _cf.CFArrayCreateMutable(None, 0, None)
+    try:
+        for i in range(_cf.CFArrayGetCount(infos)):
+            d = _cf.CFArrayGetValueAtIndex(infos, i)
+            if _str(d, "kCGWindowOwnerName") not in apps and (n := _num(d, "kCGWindowNumber")):
+                _cf.CFArrayAppendValue(ids, n)
+        img = fn(_cg.CGDisplayBounds(_cg.CGMainDisplayID()), ids, 8)
+        return Shot(img) if img else None
+    finally:
+        _cf.CFRelease(infos)
+        _cf.CFRelease(ids)
 
 
 def capture_window(window_id: int, x: float, y: float, w: float, h: float) -> Shot | None:

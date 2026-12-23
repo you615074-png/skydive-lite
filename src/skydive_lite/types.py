@@ -7,7 +7,7 @@ from typing import Any
 # Action kinds understood by the agent. Keep in sync with codec.TOOL_SPECS.
 ACTION_KINDS = (
     "click", "double_click", "right_click", "type", "key", "scroll", "drag",
-    "open_app", "wait", "done", "fail",
+    "open_app", "wait", "point", "ask_user", "done", "fail",
 )
 
 
@@ -61,6 +61,8 @@ class Action:
             return f"drag {t(self.target)} -> {t(self.target2)}"
         if k == "wait":
             return f"wait {self.amount}"
+        if k == "point":
+            return f"point {t(self.target)} {self.text or ''}".strip()
         return f"{k} {self.text or ''}".strip()
 
 

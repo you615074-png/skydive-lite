@@ -37,6 +37,10 @@ LABEL_SYNONYMS = {
 STOP_WORDS = {"停", "停止", "停下", "别动", "暂停", "stop", "取消任务", "算了"}
 EXIT_WORDS = {"退出", "结束会话", "再见", "exit", "quit"}
 
+YES_WORDS = {"确定", "确认", "是", "是的", "好", "好的", "可以", "对", "对的", "嗯", "行", "没问题", "同意", "允许", "发", "发送", "点", "删", "删除",
+             "继续", "yes", "y", "ok", "okay", "sure"}
+NO_WORDS = {"取消", "不", "不要", "不行", "不用", "不可以", "不同意", "别", "否", "不是", "不对", "先别", "先不要", "no", "n", "cancel"}
+
 # Frequent speech-recognition slips on short commands (homophones), fixed before matching.
 _VERB_SLIPS = re.compile(r"^(电|店|垫|典|殿|甸|练|恋|顛|颠|滇)(?=\S)")
 _WORD_SLIPS = {"程号": "乘号", "成号": "乘号", "城号": "乘号", "惩号": "乘号", "清楚": "清除", "等好": "等号",
@@ -59,6 +63,15 @@ def is_stop(text: str) -> bool:
     """Stops the current task. Exit words stop it too (the session then ends)."""
     t = normalize(text).lower()
     return t in STOP_WORDS or t in EXIT_WORDS
+
+
+def yes_or_no(text: str) -> bool | None:
+    """The answer to "may I?". None: neither, the user said something else."""
+    t = _PUNCT.sub("", text).lower()
+    t = re.sub(r"(吧|啊|呀|哦|了|的话)+$", "", t)
+    if t in NO_WORDS or is_stop(t) or re.fullmatch(r"(还是|先)*(别|不要|不用|不)(发|删|点|按|动|做|弄|提交|安装|退出)?(送|除)?了?", t):
+        return False
+    return True if t in YES_WORDS else None
 
 
 def is_exit(text: str) -> bool:

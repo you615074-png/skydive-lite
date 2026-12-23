@@ -63,7 +63,7 @@ WHISPER_MODELS = (
 class Utterance:
     text: str
     source: str                       # voice | stdin | script
-    t_said: float                     # when the user finished speaking/typing
+    t_said: float = field(default_factory=time.time)                     # when the user finished speaking/typing
     t_ready: float = field(default_factory=time.time)    # when the text became available
     more: bool = False                # spoken, and the speaker may still go on: prepare, but do not act yet
     whole: bool = False               # the previous utterance went on after a pause; this is all of it
@@ -92,6 +92,8 @@ class Inbox:
         self.log: list[Utterance] = []
         self.drained: list[Utterance] = []
         self.exit_requested = False
+        self.asking = ""              # the question the user is being asked right now
+        self.on_ask: Callable[[str], None] = lambda q: None        # shows or says it
         self.open = False             # the last utterance may not be finished yet (or its speaker is going on)
 
     def wait_settled(self, timeout: float = 16.0) -> bool:
@@ -109,6 +111,21 @@ class Inbox:
 
     def pending(self) -> bool:
         return not self.q.empty()
+
+    def ask(self, question: str, timeout: float = 60.0) -> str | None:
+        """Put a question to the user and wait for what they say or type next. None: no answer."""
+        self.asking = question
+        self.on_ask(question)
+        end = time.time() + timeout
+        try:
+            while time.time() < end:
+                u = self.get(timeout=0.2)
+                if u is not None and not (u.more and self.wait_settled()):     # else: a longer version is waiting
+                    return u.text
+            return None
+        finally:
+            self.asking = ""
+            self.on_ask("")
 
     def drain(self) -> list[str]:
         self.drained = []
@@ -614,9 +631,16 @@ class LiveSession:
         self.reused = 0                      # commands served from the watcher's pre-captured observation
         self.names = local.names if local is not None else Names()
         self._lex: Lexicon | None = None
+        self.hands: Any = None               # native.UserInput
+        inbox.on_ask = self._show_question
         for src in self.sources:
             if isinstance(src, VoiceInput):
                 src.lexicon = self.lexicon
+
+    def _show_question(self, question: str) -> None:
+        if question:
+            self.log("？ " + question + "（说或输入“确定”“取消”，或直接回答）")
+            self.speaker.say(question)
 
     def lexicon(self) -> Lexicon:
         """What can be said on the current screen."""
@@ -699,7 +723,7 @@ class LiveSession:
                 self.reused += 1
             cfg = self.make_cfg(task)
             agent = Agent(self.brain, self.env, self.caps, cfg, log=self.log)
-            agent.inbox = self.inbox
+            agent.inbox, agent.ask, agent.hands = self.inbox, self.inbox.ask, self.hands
             if self.fast_path:
                 agent.quick = self._quick
             res = agent.run()
