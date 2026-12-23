@@ -342,6 +342,7 @@ def test_agent_stops_when_stuck(tmp_path):
     assert res.status == "stuck" and res.steps == 3
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS")
 def test_change_detection_sees_small_digit_change(tmp_path):
     from skydive_lite.imaging import changed_pixels, thumbnail
     a, b = Canvas(768, 696, (40, 40, 40)), Canvas(768, 696, (40, 40, 40))
@@ -2185,6 +2186,7 @@ def test_the_model_cannot_ask_for_a_password(tmp_path):
     assert not ok and "密码" in line
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS")
 def test_a_stop_ends_long_typing(monkeypatch):
     from skydive_lite import native
     posted = []
@@ -2238,6 +2240,7 @@ def test_screenshots_and_keys_are_not_sent_in_the_clear():
         OpenAICompat(base_url="http://api.example.com/v1", model="m", api_key="k")._new_conn()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="needs macOS")
 def test_no_modifier_stays_held_after_a_shortcut(monkeypatch):
     """Seen for real: after ⌃⇧Space the next click came out as ⌃click, a context menu."""
     from skydive_lite import native
@@ -2387,11 +2390,18 @@ def test_money_is_only_spent_by_the_user():
     assert _level(CLICK1, page("了解权益", price)) == "ok"
 
 
-def test_a_crowd_of_little_texts_gets_a_closer_look():
-    o = Observation(step=0, frame=frame())
-    o.elements = [Element(i, "AXPictureText", str(i), None, (300 + 42 * (i % 5), 300 + 42 * (i // 5), 16, 12)) for i in range(20)]
-    caps = Capabilities(vision=True)
-    assert Agent._crowded(Target(x=260, y=230), o, caps) and not Agent._crowded(Target(x=900, y=600), o, caps)
+def test_a_crowd_of_little_things_gets_a_closer_look():
+    from skydive_lite.coords import crowded
+    # left half: boxes of 4 grey pixels with gaps of 3 (a seating plan); right half: one large button on white
+    seats = bytes(200 if i < 80 and i % 7 < 4 and j % 7 < 4 else 90 if 100 < i < 150 and 30 < j < 60 else 255
+                  for j in range(100) for i in range(160))
+    f = dataclasses.replace(frame(), thumb=seats)
+    assert crowded(f, 400, 500) and not crowded(f, 1500, 500) and not crowded(frame(), 400, 500)
+    o, caps = Observation(step=0, frame=f), Capabilities(vision=True)
+    assert Agent._crowded(Target(x=260, y=330), o, caps) and not Agent._crowded(Target(x=1000, y=330), o, caps)
+    from skydive_lite.desktop import add_picture_text
+    lines = [{"text": "LL", "box": [390, 490, 16, 12]}, {"text": "LL", "box": [1490, 490, 16, 12]}, {"text": "Row 12", "box": [390, 590, 60, 12]}]
+    assert [e.center[0] > 1000 or e.label for e in add_picture_text([], lines, f, 1)] == [True, "Row 12"]      # "47" read as "LL"
 
 
 @pytest.mark.parametrize("texts,stops", [

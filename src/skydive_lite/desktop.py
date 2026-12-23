@@ -221,6 +221,8 @@ def add_picture_text(elements: list[Element], lines: list[dict[str, Any]], frame
                           and (key in (s := "".join(f"{e.label}{e.value or ''}".lower().split())) or s in key)
                           for e in named):
             continue
+        if len(key) <= 2 and coords.crowded(frame, cx, cy):
+            continue                                     # "47" is read as "LL" there, which leads the model astray
         out.append(Element(idx=len(out) + 1, role=PICTURE_TEXT, label=text[:60], value=None, frame=(x, y, w, h), pid=pid))
         if len(out) - len(elements) >= limit:
             break

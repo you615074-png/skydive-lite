@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .codec import LINE_PROTOCOL_HELP, TOOL_SPECS, DecodeError, coord_sentence, decode_text, decode_tool_call
-from .coords import OutOfBounds, raw_to_capture
+from .coords import OutOfBounds, crowded, raw_to_capture
 from .guard import aimed_at, detect_blocker, judge, redact
 from .intent import APP_NAMES, is_stop, yes_or_no
 from .providers import ChatResult, ProviderError, StreamAborted, image_part
@@ -614,13 +614,10 @@ class Agent:
 
     @staticmethod
     def _crowded(t: Target, obs: Observation, caps: Capabilities) -> bool:
-        """Many little texts around the point (a seating plan, a calendar): a few pixels off is the neighbour."""
         try:
-            x, y = raw_to_capture(t.x, t.y, caps, obs.frame)            # type: ignore[arg-type]
+            return crowded(obs.frame, *raw_to_capture(t.x, t.y, caps, obs.frame))            # type: ignore[arg-type]
         except OutOfBounds:
             return False
-        near = 60 * obs.frame.capture_w / max(1, obs.frame.model_w)     # type: ignore[union-attr]
-        return sum(e.role == "AXPictureText" and abs(e.center[0] - x) < near and abs(e.center[1] - y) < near for e in obs.elements) >= 4
 
     def _refine_wanted(self, a: Action, obs: Observation) -> bool:
         if a.kind not in ("click", "double_click", "right_click", "type") or a.target is None or not a.target.is_point:

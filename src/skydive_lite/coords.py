@@ -64,3 +64,35 @@ def fit_scale(pairs: list[tuple[float, float]]) -> float:
     if den == 0:
         raise ValueError("cannot fit scale: all outputs are zero")
     return num / den
+
+
+THUMB_W, THUMB_H = 160, 100
+
+
+def _turns(v: list[int], step: int = 5) -> int:
+    """How often the brightness along a line goes up and down again."""
+    n = way = 0
+    hi = lo = v[0]
+    for x in v:
+        hi, lo = max(hi, x), min(lo, x)
+        if way <= 0 and x - lo >= step:
+            way, hi, n = 1, x, n + 1
+        elif way >= 0 and hi - x >= step:
+            way, lo, n = -1, x, n + 1
+    return n
+
+
+def crowded(frame: Frame, x: float, y: float) -> bool:
+    """Many little things side by side around this point (capture pixels): a seating plan, a calendar, tiny icons. A few
+    pixels off is the neighbour there. Judged by the small grey picture: light and dark alternate in both directions."""
+    t, r = frame.thumb, 12
+    if not t or len(t) != THUMB_W * THUMB_H or not frame.capture_w or not frame.capture_h:
+        return False
+    cx = int((x - frame.offset_x) * THUMB_W / frame.capture_w)
+    cy = int((y - frame.offset_y) * THUMB_H / frame.capture_h)
+    xs, ys = range(max(0, cx - r), min(THUMB_W, cx + r + 1)), range(max(0, cy - r), min(THUMB_H, cy + r + 1))
+    if len(xs) < r or len(ys) < r:
+        return False
+    rows = sorted(_turns([t[j * THUMB_W + i] for i in xs]) for j in ys)
+    cols = sorted(_turns([t[j * THUMB_W + i] for j in ys]) for i in xs)
+    return min(rows[len(rows) // 2], cols[len(cols) // 2]) >= 3
