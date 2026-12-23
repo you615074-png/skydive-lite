@@ -350,6 +350,11 @@ def cmd_mcp(a: argparse.Namespace) -> None:
     serve(a)
 
 
+def cmd_install(a: argparse.Namespace) -> None:
+    from .bundle import install
+    print(f"装好了：{install(a.to)}\n双击打开，或在“聚焦”里搜 Skydive Lite。第一次会带你去开两个权限。")
+
+
 def cmd_replay(a: argparse.Namespace) -> None:
     from .replay import main as replay
     out = replay(a.trace, a.out)
@@ -426,6 +431,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--steps", type=int, default=25)
     p.add_argument("--confirm", choices=["risky", "all"], default="risky", help="哪些动作先问你：难以撤销的，或每一个")
     p.set_defaults(fn=cmd_app)
+
+    p = sub.add_parser("install-app", help="装成一个能双击打开的 App（放在 ~/Applications）")
+    p.add_argument("--to", default="~/Applications", help="装到哪个文件夹")
+    p.set_defaults(fn=cmd_install)
 
     p = sub.add_parser("mcp", help="给 Claude Code、Codex 等其他 agent 用的接口（MCP，stdio）")
     add_model_args(p)

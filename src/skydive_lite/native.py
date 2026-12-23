@@ -155,6 +155,23 @@ def available() -> bool:
         return False
 
 
+def screen_allowed() -> bool:
+    """May this process record the screen? Checks only."""
+    try:
+        _cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        return bool(_cg.CGPreflightScreenCaptureAccess())
+    except Exception:
+        return False
+
+
+def request_access() -> None:
+    """Puts the app on the lists in System Settings and shows the system's own dialogs. Only the user can say yes."""
+    for name in ("CGRequestPostEventAccess", "CGRequestScreenCaptureAccess"):
+        if (f := getattr(_cg, name, None)) is not None:
+            f.restype = ctypes.c_bool
+            f()
+
+
 def _post(ev: int | None) -> None:
     if not ev:
         raise RuntimeError("CGEvent 创建失败")

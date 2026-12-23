@@ -1883,3 +1883,38 @@ def test_replay_page_shows_steps_questions_and_escapes_what_was_on_screen(tmp_pa
     page = open(replay.main(str(f), None), encoding="utf-8").read()
     assert "<h1>发邮件</h1>" in page and "<script>alert" not in page and "等你处理" in page
     assert "问你：要点发送" in page and "li class=no" in page and "模型 1.9 秒 · 看画面 0.4 秒" in page and "data:image/jpeg" in page
+
+
+# ------------------------------------------------------------------ installed app
+def test_permission_guide_waits_for_the_user_and_starts_afresh(monkeypatch):
+    import queue
+    import threading
+
+    from skydive_lite import app, native
+    panel = _FakePanel()
+    panel.events, panel.closed, panel.close = queue.Queue(), threading.Event(), lambda: panel.sent.append(("closed", {}))
+    answers = iter([["辅助功能", "屏幕录制"], ["屏幕录制"], []])
+    monkeypatch.setattr(app, "missing", lambda: next(answers))
+    monkeypatch.setattr(native, "request_access", lambda: panel.sent.append(("requested", {})))
+    monkeypatch.setattr(app.subprocess, "run", lambda argv, **kw: panel.sent.append(("open", {"what": argv[1]})))
+    monkeypatch.setattr(app.os, "execv", lambda *a: panel.sent.append(("restart", {})))
+    panel.events.put({"answer": "确定"})
+    app.get_permissions(panel, wait=0.01)
+    assert [e for e, _ in panel.sent] == ["ask", "requested", "open", "closed", "restart"]
+    assert "辅助功能" in panel.sent[0][1]["text"] and panel.sent[2][1]["what"].endswith("Privacy_Accessibility")
+
+    monkeypatch.setattr(app, "missing", lambda: ["屏幕录制"])
+    panel.events.put({"answer": "取消"})
+    assert app.get_permissions(panel, wait=0.01) is False
+
+
+def test_install_does_not_touch_an_app_of_the_same_name_that_is_not_ours(tmp_path):
+    import plistlib
+
+    from skydive_lite import bundle
+    c = tmp_path / "Skydive Lite.app" / "Contents"
+    c.mkdir(parents=True)
+    (c / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.someone.else"}))
+    with pytest.raises(SystemExit, match="没有动它"):
+        bundle.install(str(tmp_path))
+    assert (c / "Info.plist").exists()

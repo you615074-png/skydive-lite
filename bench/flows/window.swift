@@ -1,5 +1,5 @@
 // Shows one local page in its own window without taking focus, and keeps writing the page's `S` object (its state) to a file.
-//   window <page.html> <title> <x> <y> <w> <h> <state.json> [front]
+//   window <page.html> <title> <x> <y> <w> <h> <state.json> [front|focus]   (front: above other windows; focus: also takes the keyboard)
 import Cocoa
 import WebKit
 
@@ -16,6 +16,7 @@ win.contentView = web
 let url = URL(fileURLWithPath: a[1])
 web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
 let front = a.count > 8
+if front && a[8] == "focus" { DispatchQueue.main.async { app.activate(ignoringOtherApps: true); win.makeKeyAndOrderFront(nil); win.makeFirstResponder(web) } }
 if front { win.orderFrontRegardless() } else { win.orderBack(nil) }
 if !front { for t in [0.1, 0.5] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { win.orderBack(nil) } } }
 Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { _ in

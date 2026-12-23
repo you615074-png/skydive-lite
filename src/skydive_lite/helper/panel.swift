@@ -34,6 +34,8 @@ final class Model: ObservableObject {
     @Published var question = ""
     @Published var plan = ""
     @Published var canAgree = true          // yes/no question (else: a free answer)
+    @Published var yes = "可以"
+    @Published var no = "先不要"
     @Published var result = ""
     @Published var typed = ""
     @Published var hint = ""
@@ -171,8 +173,8 @@ struct CapsuleView: View {
                 if !m.plan.isEmpty { Text(m.plan).font(.system(size: 12)).foregroundStyle(ink.opacity(0.55)).lineLimit(2) }
                 if m.canAgree {
                     HStack(spacing: 8) {
-                        Button("先不要") { send(["answer": "取消"]) }.buttonStyle(Quiet()).keyboardShortcut(.cancelAction)
-                        Button("可以") { send(["answer": "确定"]) }.buttonStyle(Quiet(strong: true))
+                        Button(m.no) { send(["answer": "取消"]) }.buttonStyle(Quiet()).keyboardShortcut(.cancelAction)
+                        Button(m.yes) { send(["answer": "确定"]) }.buttonStyle(Quiet(strong: true))
                     }
                 }
             }
@@ -365,6 +367,18 @@ struct SetupView: View {
 
 // ------------------------------------------------------------------ start
 signal(SIGPIPE, SIG_IGN)
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--icon" {       // the app icon, for bundle.py
+    let art = ZStack {
+        RoundedRectangle(cornerRadius: 185, style: .continuous).fill(Color(red: 0.98, green: 0.965, blue: 0.93)).frame(width: 824, height: 824)
+            .shadow(color: .black.opacity(0.25), radius: 14, y: 10)
+        Pointer().fill(clay.gradient).frame(width: 430, height: 430).offset(x: 14, y: 14).shadow(color: .black.opacity(0.18), radius: 16, y: 12)
+    }.frame(width: 1024, height: 1024)
+    let done = MainActor.assumeIsolated { () -> Bool in
+        guard let i = ImageRenderer(content: art).cgImage, let png = NSBitmapImageRep(cgImage: i).representation(using: .png, properties: [:]) else { return false }
+        return (try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))) != nil
+    }
+    exit(done ? 0 : 1)
+}
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let capsule = CapsulePanel(), stage = Stage()
@@ -420,6 +434,7 @@ func handle(_ m: [String: Any]) {
     case "point": stage.orderFrontRegardless(); stage.point(CGPoint(x: num("x"), y: num("y")), text)
     case "ask":
         model.question = text; model.plan = m["plan"] as? String ?? ""; model.canAgree = m["yesno"] as? Bool ?? true
+        model.yes = m["yes"] as? String ?? "可以"; model.no = m["no"] as? String ?? "先不要"
         model.mood = text.isEmpty ? .working : .asking
         if !text.isEmpty { capsule.show(typing: !model.canAgree) }
     case "result":

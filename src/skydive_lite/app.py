@@ -8,8 +8,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import re
 import shutil
+import subprocess
+import sys
 import threading
 from typing import Any
 
@@ -152,6 +155,42 @@ class App:
                 e.close()
 
 
+def missing() -> list[str]:
+    """Permissions that are not there yet, asked of a fresh process: macOS does not update a running one."""
+    p = subprocess.run([sys.executable, "-c", "from skydive_lite import native as n; print(int(n.available()), int(n.screen_allowed()))"],
+                       capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    ok = p.stdout.split()
+    return [name for name, y in zip(("辅助功能", "屏幕录制"), ok, strict=False) if y != "1"] if len(ok) == 2 else []
+
+
+def get_permissions(panel: Any, wait: float = 1.0) -> bool:
+    """Guide the user through System Settings. False: they closed the app instead."""
+    from . import native
+    asked = False
+    while need := missing():
+        if not asked:
+            panel.send("ask", text=f"先给它{'和'.join(f'“{n}”' for n in need)}权限，它才能看到窗口、替你点。",
+                       plan="在打开的设置页里，把 Skydive Lite（或你用来启动它的应用）打开。开好后这里会自动继续。", yesno=True,
+                       yes="打开设置", no="退出")
+            asked = True
+        try:
+            m = panel.events.get(timeout=wait)
+        except queue.Empty:
+            if panel.closed.is_set():
+                return False
+            continue
+        if "quit" in m or m.get("answer") == "取消":
+            return False
+        if m.get("answer") == "确定":
+            native.request_access()
+            pane = "Accessibility" if "辅助功能" in need else "ScreenCapture"
+            subprocess.run(["open", f"x-apple.systempreferences:com.apple.preference.security?Privacy_{pane}"])
+    if asked:                                   # the running process still has the old answer: start afresh
+        panel.close()
+        os.execv(sys.executable, [sys.executable, "-u", "-m", "skydive_lite.cli", *sys.argv[1:]])
+    return True
+
+
 def main(a: argparse.Namespace) -> None:
     from .agent import RunConfig
     from .cli import launch_local, listen_to_hands, make_desktop
@@ -162,6 +201,9 @@ def main(a: argparse.Namespace) -> None:
     panel = Panel.launch()
     if panel is None:
         raise SystemExit("界面打不开：" + Panel.why)
+    if not get_permissions(panel):
+        panel.close()
+        return
     desk = make_desktop(a)
     desk.overlay = panel
     inbox, speaker = Inbox(), Speaker(enabled=bool(load_choice().get("speak")))
