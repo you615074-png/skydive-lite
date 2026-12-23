@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import json
 import re
+import sys
 import time
 
 import pytest
@@ -682,16 +683,195 @@ def test_websocket_frame_roundtrip():
     assert ws.recv_json() == {"type": "x"}
 
 
-def test_live_segmenter_splits_on_pause():
+def _sound(*parts):
+    """Frames of loud (True) or quiet (False) audio: (loud, frames), ..."""
     import array
 
-    from skydive_lite.live import FRAME, Segmenter
+    from skydive_lite.live import FRAME
     loud = array.array("h", [3000, -3000] * (FRAME // 2)).tobytes()
-    quiet = bytes(FRAME * 2)
-    seg = Segmenter(end_silence_ms=300, min_speech_ms=150)
-    out = [seg.feed(f) for f in [quiet] * 5 + [loud] * 20 + [quiet] * 12 + [loud] * 3 + [quiet] * 12]
-    utts = [o for o in out if o]
-    assert len(utts) == 1 and len(utts[0]) >= 20 * FRAME * 2      # the 90 ms blip is dropped as too short
+    return [loud if on else bytes(FRAME * 2) for on, n in parts for _ in range(n)]
+
+
+def test_endpointer_reports_start_pause_and_blips():
+    from skydive_lite.live import FRAME, PRE_FRAMES, Endpointer
+    ep = Endpointer(pause_ms=210)
+    out = [ep.feed(f) for f in _sound((0, 20), (1, 20), (0, 12), (1, 3), (0, 12))]
+    assert [k for k, _ in out if k not in ("idle", "audio")] == ["start", "pause", "start", "drop"]   # 90 ms is no word
+    start = next(i for i, (k, _) in enumerate(out) if k == "start")
+    assert len(out[start][1]) == PRE_FRAMES * FRAME * 2                  # a bit of audio from before the word
+    assert next(i for i, (k, _) in enumerate(out) if k == "pause") == 20 + 20 + 7 - 1
+
+
+def _calculator():
+    els = [Element(i + 1, "AXButton", t, None, (0, 0, 9, 9))
+           for i, t in enumerate(["7", "8", "9", "Add", "Multiply", "Equals", "All Clear", "Save", "Delete"])]
+    return Observation(step=0, frame=None, elements=els)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="pinyin comes from CoreFoundation")
+def test_short_commands_are_matched_by_sound_with_what_is_on_screen():
+    from skydive_lite.hear import Heard, Lexicon
+    from skydive_lite.intent import quick_action
+    obs = _calculator()
+    lex = Lexicon(obs)
+
+    def target(*texts, others=()):
+        cmd = lex.command(Heard(*texts, others=list(others)))
+        a = quick_action(cmd[0], obs) if cmd else None
+        return (a[0].target.element, cmd[1]) if a else None
+    assert target("店家好", "脸颊好") == (4, True)              # 点加号
+    assert target("电成号。", "变成号") == (5, True)            # 点乘号
+    assert target("点酒。", "碘酒") == (3, True)                # 点九
+    assert target("1.7", "") == (1, True)
+    assert target("点吧", "点吧") is None                       # could be 点八, but nothing else says so
+    assert target("点吧", "点吧", others=["点八"]) == (2, False)
+    assert target("点击", "点击", others=["点七"]) == (1, False)   # wait: "点击 ... 保存"
+    assert target("保存", "保存") == (8, False)                  # "保存 ... 到桌面"
+    assert target("点删除", "点删除") == (9, False)              # cannot be taken back: wait for the end
+    assert target("脸颊有点红", "脸颊") is None                  # one recogniser dropped half of it
+    assert target("点七", "点八") is None                       # they disagree
+    assert lex.command(Heard("婷", "停")) == ("停", True)
+    assert lex.command(Heard("输入你好。", "输入你好")) == ("输入你好", False)
+    assert "点加号" in lex.words and "点七" in lex.words
+    assert lex.sentence(Heard("改成成以五", "改成五")) == "改成乘以五"
+    assert lex.sentence(Heard("那个酒帮我按一下", "")) == "那个9帮我按一下"
+    assert lex.sentence(Heard("点用下角的等于", "点右下角的等于")) == "点右下角的等于"
+    # without a screen (or for whisper, which has one reading only) nothing is invented
+    assert Lexicon().command(Heard("店家好")) is None and Lexicon().command(Heard("按回车"))[1]
+
+
+class _FakeEars:
+    """Answers with the given texts, one per utterance."""
+
+    def __init__(self, *texts):
+        self.texts, self.words = list(texts), []
+
+    def begin(self, words):
+        self.words = words
+
+    def feed(self, pcm):
+        pass
+
+    def finish(self):
+        from skydive_lite.hear import Heard
+        return Heard(self.texts.pop(0))
+
+    def cancel(self):
+        pass
+
+
+def _listen(frames, *texts, speaker=None, echo=False):
+    from skydive_lite.hear import Lexicon
+    from skydive_lite.live import Inbox, VoiceInput
+    inbox = Inbox()
+    v = VoiceInput(inbox, _FakeEars(*texts), frames, speaker, log=lambda s: None)
+    v.lexicon = lambda: Lexicon(_calculator())
+    v.echo = echo
+    seen = []
+    put = inbox.put
+    inbox.put = lambda u: (put(u), seen.append((u.text, u.more, u.whole)))
+    v.run()
+    assert not inbox.open
+    return seen
+
+
+def test_voice_acts_at_once_on_commands_and_joins_a_sentence_with_pauses():
+    word, breath, end = (1, 10), (0, 12), (0, 30)
+    assert _listen(_sound((0, 12), word, end), "点七") == [("点七", False, False)]
+    # "把背景 ... 去掉": handed over early as unfinished, then again as a whole
+    assert _listen(_sound((0, 12), word, breath, word, end), "把背景", "去掉") == [
+        ("把背景", True, False), ("把背景去掉", True, True)]
+    # a longer pause ends it
+    assert _listen(_sound((0, 12), word, end, word, end), "把背景", "调亮一点") == [
+        ("把背景", True, False), ("调亮一点", True, False)]
+    assert _listen(_sound((0, 12), word, breath, word, end), "点七", "然后点八") == [
+        ("点七", False, False), ("点八", False, False)]
+    # not acted on before it is clear that nothing follows
+    assert _listen(_sound((0, 12), word, breath, word, end), "保存", "到桌面") == [("保存到桌面", True, True)]
+    assert _listen(_sound((0, 12), word, end), "保存") == [("保存", False, False)]
+
+
+def test_sentences_get_a_second_opinion_only_when_the_cloud_model_needs_it():
+    from skydive_lite.hear import Lexicon
+    from skydive_lite.live import FRAME, PRE_FRAMES, Inbox, VoiceInput
+    asked = []
+    inbox = Inbox()
+    v = VoiceInput(inbox, _FakeEars("点七", "把CD", "切到前面"),
+                   _sound((0, 12), (1, 10), (0, 30), (1, 10), (0, 12), (1, 10), (0, 30)), log=lambda s: None,
+                   second=lambda pcm: asked.append(len(pcm)) or "把Obsidian切到前面。")
+    v.lexicon = lambda: Lexicon(_calculator())
+    v.run()
+    assert inbox.drain() == ["点七", "把CD", "把CD切到前面"] and not asked
+    assert inbox.log[0].again is None                                   # a command: nothing to ask
+    note = inbox.hint(["把CD切到前面"])
+    assert "把Obsidian切到前面" in note and len(asked) == 1
+    assert asked[0] >= 2 * 10 * FRAME * 2 + PRE_FRAMES * FRAME * 2       # all parts of the sentence
+    assert "把Obsidian切到前面" in inbox.hint(["把CD切到前面"]) and len(asked) == 1
+
+
+def test_time_since_speech_ended_includes_recognition():
+    from skydive_lite.live import Inbox, VoiceInput
+
+    class Slow(_FakeEars):
+        def finish(self):
+            time.sleep(0.1)
+            return super().finish()
+    inbox = Inbox()
+    VoiceInput(inbox, Slow("按回车"), _sound((0, 12), (1, 10), (0, 30)), log=lambda s: None).run()
+    u = inbox.log[0]
+    assert u.t_ready - u.t_said >= 0.3                       # 0.21 s of silence + 0.1 s
+
+
+def test_up_and_down_are_checked_before_anything_is_done():
+    from skydive_lite.hear import Lexicon, up_or_down
+    from skydive_lite.live import Inbox, VoiceInput
+    assert up_or_down("点一下上面那个") == "上" and up_or_down("算一下 12") == ""
+
+    def say(fast, slow):
+        inbox = Inbox()
+        v = VoiceInput(inbox, _FakeEars(fast), _sound((0, 12), (1, 10), (0, 30)), log=lambda s: None, second=lambda pcm: slow)
+        obs = _calculator()
+        obs.elements += [Element(20, "AXButton", "上一页", None, (0, 0, 9, 9)), Element(21, "AXButton", "下一页", None, (0, 0, 9, 9))]
+        v.lexicon = lambda: Lexicon(obs)
+        v.run()
+        return [u.text for u in inbox.log]
+    assert say("点上一页", "点下一页。") == ["点下一页"]
+    assert say("点上一页", "点上一页。") == ["点上一页"]
+    assert say("最上面一排中间那个", "最下面一排中间那个") == ["最下面一排中间那个"]
+    assert say("最上面一排中间那个", "") == ["最上面一排中间那个"]        # the second engine failed
+
+
+def test_only_stop_is_heard_while_we_are_talking():
+    class Talking:
+        text, stopped = "算好了，结果是 7。", False
+
+        def busy(self):
+            return not self.stopped
+
+        def stop(self):
+            self.stopped = True
+    one = _sound((0, 12), (1, 10), (0, 30))
+    sp = Talking()
+    assert _listen(one, "点七", speaker=sp, echo=True) == [] and not sp.stopped
+    assert _listen(one, "停", speaker=sp, echo=True) == [("停", False, False)] and sp.stopped
+    sp = Talking()
+    sp.text = "好的，停下了。"
+    assert _listen(one, "停下", speaker=sp, echo=True) == [] and not sp.stopped        # that was us
+
+
+def test_inbox_holds_actions_back_while_the_speaker_goes_on():
+    import threading
+
+    from skydive_lite.live import Inbox, Utterance
+    inbox = Inbox()
+    assert inbox.wait_settled() is False
+    inbox.open = True
+    threading.Timer(0.05, lambda: setattr(inbox, "open", False)).start()
+    t = time.monotonic()
+    assert inbox.wait_settled() is False and time.monotonic() - t >= 0.04          # nothing more came: go ahead
+    inbox.open = True
+    threading.Timer(0.05, lambda: inbox.put(Utterance("把背景去掉", "voice", 0.0, whole=True))).start()
+    assert inbox.wait_settled() is True                                             # the whole sentence is here
 
 
 def test_quick_action_fast_path():

@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import threading
 import time
 import tomllib
 from typing import Any
@@ -109,6 +111,36 @@ def launch_eyes(a: argparse.Namespace) -> Any:
     return eyes
 
 
+def launch_stt(a: argparse.Namespace) -> tuple[Any, Any]:
+    """Speech to text on this Mac: (first, second opinion). The recognisers built into macOS 26+ are fast and good at
+    short commands; whisper.cpp, if installed, is asked again about sentences for the cloud model."""
+    from .helper.ears import Ears
+    from .live import Transcriber, find_whisper_model
+    t = time.time()
+    model = find_whisper_model(a.whisper_model) if a.stt != "system" else None
+    if a.stt != "whisper":
+        if not Ears.compiled():
+            print("== 首次使用，编译听写小程序（几秒，只需一次）")
+        ears = Ears.launch()
+        if ears is not None:
+            second = Transcriber(model) if model and shutil.which("whisper-server") else None
+            if second is not None:
+                threading.Thread(target=second.start, daemon=True).start()
+            print(f"== 语音识别：{ears.name}（启动 {time.time() - t:.1f}s），输入：{a.voice}"
+                  + ("；要交给云端的整句再由 whisper.cpp 复核" if second is not None else ""))
+            return ears, second
+        if a.stt == "system":
+            raise SystemExit("系统自带的语音识别不可用：" + Ears.why)
+        print(f"!! 系统自带的语音识别不可用（{Ears.why}），改用 whisper.cpp。")
+    if not model:
+        raise SystemExit("找不到 whisper.cpp 模型（ggml-*.bin），用 --whisper-model 指定")
+    stt = Transcriber(model)
+    stt.start()
+    print(f"== 语音识别：whisper.cpp {os.path.basename(model)}（{'常驻服务' if stt.port else '命令行'}，"
+          f"启动 {time.time() - t:.1f}s），输入：{a.voice}")
+    return stt, None
+
+
 def launch_local(a: argparse.Namespace) -> Any:
     """The on-device model (loads in the background), or None with a one-line hint."""
     from .local import LocalModel, why_unavailable
@@ -206,7 +238,7 @@ def cmd_live(a: argparse.Namespace) -> None:
     from . import native
     from .agent import RunConfig
     from .desktop import CuaDriver, Desktop, screen_locked
-    from .live import Inbox, LineInput, LiveSession, Speaker, Transcriber, VoiceInput, find_whisper_model
+    from .live import Inbox, LineInput, LiveSession, Speaker, VoiceInput
     client, prof = make_client(a)
     if screen_locked():
         raise SystemExit("屏幕已锁定，解锁后再运行。")
@@ -217,28 +249,18 @@ def cmd_live(a: argparse.Namespace) -> None:
         print("!! 当前终端没有“辅助功能”权限，退回 cua-driver（慢）。")
     inbox, speaker = Inbox(), Speaker(enabled=not a.no_speak)
     sources: list = []
-    stt = local = None
+    stt = second = local = None
     try:
         caps = get_caps(client, a, prof, 1280, 720)
         print("== " + summarize_caps(caps))
         if a.voice:
-            model = find_whisper_model(a.whisper_model)
-            if not model:
-                raise SystemExit("找不到 whisper.cpp 模型（ggml-*.bin），用 --whisper-model 指定")
-            stt = Transcriber(model)
-            t = time.time()
-            stt.start()
-            print(f"== 语音识别：whisper.cpp {os.path.basename(model)}"
-                  f"（{'常驻服务' if stt.port else '命令行'}，启动 {time.time() - t:.1f}s），输入：{a.voice}")
-            sources.append(VoiceInput(inbox, stt, a.voice, speaker))
+            stt, second = launch_stt(a)
+            sources.append(VoiceInput(inbox, stt, a.voice, speaker, second=second))
         if a.script is not None:
             sources.append(LineInput(inbox, script=a.script))
         if not sources or a.stdin:
             sources.append(LineInput(inbox))
             print("== 直接输入指令后回车；执行中可以随时输入新指令插话，输入“停”打断，输入“退出”结束。")
-        for s in sources:
-            s.start()
-
         local = launch_local(a)
 
         def make_cfg(task: str) -> RunConfig:
@@ -246,6 +268,8 @@ def cmd_live(a: argparse.Namespace) -> None:
                              guard=not a.no_guard)
         sess = LiveSession(client, desk, caps, make_cfg, inbox, speaker, fast_path=not a.no_fast,
                            sources=sources, idle_exit_s=a.idle_exit, watch=not a.no_watch, local=local)
+        for s in sources:
+            s.start()
         recs = sess.run()
         print("\n== 会话记录（从说完/输入完到第一个动作，以及总耗时）")
         for r in recs:
@@ -259,8 +283,9 @@ def cmd_live(a: argparse.Namespace) -> None:
         for s in sources:
             if hasattr(s, "stop"):
                 s.stop()
-        if stt is not None:
-            stt.close()
+        for engine in (stt, second):
+            if engine is not None:
+                engine.close()
         if local is not None:
             local.close()
         speaker.stop()
@@ -310,6 +335,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("live", help="实时会话：持续接收语音/文字指令，执行中可插话、打断")
     add_model_args(p)
     p.add_argument("--voice", help="语音输入：mic（默认麦克风）、mic:设备号，或音频文件路径（按实时速度播放，用于测试）")
+    p.add_argument("--stt", choices=["auto", "system", "whisper"], default="auto",
+                   help="语音识别：auto=macOS 26 自带的，装了 whisper.cpp 时用它复核整句；system / whisper=只用一种")
     p.add_argument("--whisper-model", help="whisper.cpp 模型文件（ggml-*.bin），默认自动查找")
     p.add_argument("--script", help='测试用的定时指令，例如 "0:打开计算器; 5:点 7"')
     p.add_argument("--stdin", action="store_true", help="同时从终端读取文字指令")

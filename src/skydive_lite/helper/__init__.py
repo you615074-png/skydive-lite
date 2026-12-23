@@ -39,26 +39,28 @@ class Picture:
     t: float        # time.monotonic() when the frame reached the helper
 
 
-def _binary() -> str:
-    return os.path.join(BIN_DIR, "eyes-" + hashlib.sha256(open(SOURCE, "rb").read()).hexdigest()[:12])
+def binary(source: str = SOURCE) -> str:
+    stem = os.path.splitext(os.path.basename(source))[0]
+    return os.path.join(BIN_DIR, f"{stem}-" + hashlib.sha256(open(source, "rb").read()).hexdigest()[:12])
 
 
 def compiled() -> bool:
-    return os.access(_binary(), os.X_OK)
+    return os.access(binary(), os.X_OK)
 
 
-def build() -> str:
+def build(source: str = SOURCE) -> str:
     """Path of the compiled helper; compiles it on first use or after the source changed."""
-    path = _binary()
+    path = binary(source)
+    stem = os.path.basename(path).partition("-")[0]
     if os.access(path, os.X_OK):
         return path
     if not shutil.which("swiftc"):
         raise HelperError("没有 Swift 编译器（运行 xcode-select --install 可以装上）")
     os.makedirs(BIN_DIR, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=BIN_DIR) as td:
-        tmp = os.path.join(td, "eyes")
+        tmp = os.path.join(td, stem)
         try:
-            p = subprocess.run(["swiftc", "-O", "-swift-version", "5", SOURCE, "-o", tmp], capture_output=True, text=True,
+            p = subprocess.run(["swiftc", "-O", "-swift-version", "5", source, "-o", tmp], capture_output=True, text=True,
                                timeout=180)
         except subprocess.TimeoutExpired:
             raise HelperError("编译超时") from None
@@ -67,7 +69,7 @@ def build() -> str:
             raise HelperError("编译失败：" + err[:300])
         os.replace(tmp, path)
     for old in os.listdir(BIN_DIR):          # binaries of earlier source versions
-        if old.startswith("eyes-") and old != os.path.basename(path):
+        if old.startswith(stem + "-") and old != os.path.basename(path):
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(BIN_DIR, old))
     return path

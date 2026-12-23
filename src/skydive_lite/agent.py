@@ -200,10 +200,10 @@ class Agent:
                         break
                     if said:
                         self.log("<< 插话：" + "；".join(said))
-                        heard = "（来自语音识别，可能有同音字错误，请按读音推测原意）" \
-                            if getattr(self.inbox, "voice_used", False) else ""
                         # simple commands ("点 8", "按回车") are executed at once; the model is told what was done
                         handled = {t: r for t in said if self.quick is not None and (r := self.quick(t, obs))}
+                        note = getattr(self.inbox, "hint", None)
+                        heard = note([t for t in said if t not in handled]) if note is not None else ""
                         trace.write("interject", step=step, text=said, executed=handled)
                         text = "【用户插话】" + "；".join(
                             f"{t}（已直接执行：{handled[t]}）" if t in handled else t for t in said) + heard
@@ -312,8 +312,8 @@ class Agent:
                 for a in batch:
                     if a.call_id and a.call_id in live:
                         ok, line, _ = live[a.call_id]          # already executed while the reply was streaming
-                    elif self.inbox is not None and self.inbox.pending():
-                        interrupted = True                    # the user spoke: don't run stale actions
+                    elif self._user_spoke():
+                        interrupted = True                    # don't run stale actions
                         break
                     else:
                         ok, line = self._execute(a, obs, res.text, trace, step)
@@ -389,6 +389,13 @@ class Agent:
                     t_rel=round(t_act - self._t_turn, 3))
         return ok, line
 
+    def _user_spoke(self) -> bool:
+        """Something new from the user. Waits while they are still in the middle of a sentence."""
+        if self.inbox is None:
+            return False
+        wait = getattr(self.inbox, "wait_settled", None)
+        return bool(wait() if wait is not None else self.inbox.pending())
+
     def _streamer(self, obs: Observation, live: dict[str, tuple[bool, str, Action]], trace: Trace, step: int
                   ) -> Callable[[dict[str, Any], str], None]:
         """on_call for chat_stream: run each tool call as soon as it has fully arrived."""
@@ -399,7 +406,7 @@ class Agent:
         def on_call(c: dict[str, Any], text: str) -> None:
             if state["stop"] or len(live) >= self.cfg.max_actions_per_turn:
                 return
-            if self.inbox is not None and self.inbox.pending():
+            if self._user_spoke():
                 state["stop"] = True
                 return
             try:

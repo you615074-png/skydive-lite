@@ -68,6 +68,12 @@ if _ok:
     _cf.CFStringCreateWithCString.argtypes = [_VP, ctypes.c_char_p, ctypes.c_uint32]
     _cf.CFStringGetCString.restype = ctypes.c_bool
     _cf.CFStringGetCString.argtypes = [_VP, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    _cf.CFStringCreateMutable.restype = _VP
+    _cf.CFStringCreateMutable.argtypes = [_VP, ctypes.c_long]
+    _cf.CFStringAppend.argtypes = [_VP, _VP]
+    _cf.CFStringAppend.restype = None
+    _cf.CFStringTransform.restype = ctypes.c_bool
+    _cf.CFStringTransform.argtypes = [_VP, _VP, _VP, ctypes.c_bool]
     _cf.CFNumberGetValue.restype = ctypes.c_bool
     _cf.CFNumberGetValue.argtypes = [_VP, ctypes.c_int, _VP]
 
@@ -210,6 +216,22 @@ def key(combo: str) -> None:
 # ------------------------------------------------------------------ windows
 def _cfstr(s: str) -> int:
     return _cf.CFStringCreateWithCString(None, s.encode(), _UTF8)
+
+
+def to_latin(text: str) -> str:
+    """Pinyin with tone marks for Chinese characters (CoreFoundation's own table)."""
+    if not _ok:
+        return text
+    m = _cf.CFStringCreateMutable(None, 0)
+    src = _cfstr(text)
+    try:
+        _cf.CFStringAppend(m, src)
+        _cf.CFStringTransform(m, None, ctypes.c_void_p.in_dll(_cf, "kCFStringTransformMandarinLatin"), False)
+        buf = ctypes.create_string_buffer(64 + 16 * len(text))
+        return buf.value.decode() if _cf.CFStringGetCString(m, buf, len(buf), _UTF8) else text
+    finally:
+        _cf.CFRelease(src)
+        _cf.CFRelease(m)
 
 
 _KEYS: dict[str, int] = {}

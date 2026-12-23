@@ -1,6 +1,6 @@
 """Live session: keep listening, act on each instruction, accept interjections mid-task.
 
-    voice (mic or audio file) --VAD--> whisper.cpp (local) --+
+    voice (mic or file) --VAD--> speech to text (local) -----+
     typed lines (stdin) --------------------------------------+--> Inbox --> rules (intent.py), else the on-device
     scripted lines (tests) -----------------------------------+    0.8B model (local.py), else Agent.run() with the
                                                                    cloud model; interjections abort its current
@@ -29,18 +29,26 @@ import threading
 import time
 import uuid
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from .guard import detect_blocker
+from .hear import Heard, Lexicon, up_or_down
+from .helper import HelperError
 from .intent import is_exit, is_stop, quick_action
+from .names import Names
 
 # No initial prompt: in tests a vocabulary prompt fixed one long sentence but made whisper drop or rewrite short
 # commands ("点七" -> "" / "点击"). Homophone slips are fixed in intent.fix_slips and by the model instead.
 STT_PROMPT = ""
 RATE = 16000
-FRAME = 480                     # 30 ms at 16 kHz
+FRAME_MS = 30
+FRAME = RATE * FRAME_MS // 1000
+PRE_FRAMES = 10                 # audio kept from before the first loud frame
+PAUSE_MS = 210                  # silence after which the text is taken
+HOLD_MS = 600                   # silence after which the speaker is taken to have finished
 WHISPER_MODELS = (
     "~/.cache/skydive-lite/whisper/*.bin",
     "~/.hermes/cache/models/ggml-large-v3-turbo*.bin",
@@ -57,14 +65,41 @@ class Utterance:
     source: str                       # voice | stdin | script
     t_said: float                     # when the user finished speaking/typing
     t_ready: float = field(default_factory=time.time)    # when the text became available
+    more: bool = False                # spoken, and the speaker may still go on: prepare, but do not act yet
+    whole: bool = False               # the previous utterance went on after a pause; this is all of it
+    alt: str = ""                     # what the second recogniser understood, if different
+    better: str = ""                  # the same from a slower recogniser that is better at sentences
+    again: Callable[[], str] | None = None      # asks that recogniser
+
+    def hint(self) -> str:
+        """For the cloud model: this was spoken, and what else it may have been."""
+        if self.source != "voice":
+            return ""
+        if self.again is not None:
+            self.better, self.again = self.again(), None
+        same = {"", self.text.strip(" 。")}
+        note = "来自语音识别，可能有同音字错误；请按读音推测原意，例如“成以”=“乘以”。"
+        if self.better.strip(" 。") not in same:
+            note += f"另一个更擅长整句的识别引擎听成：{self.better}。"
+        if self.alt.strip(" 。") not in same | {self.better.strip(" 。")}:
+            note += f"第三个听成：{self.alt}。"
+        return f"（{note}）"
 
 
 class Inbox:
     def __init__(self) -> None:
         self.q: queue.Queue[Utterance] = queue.Queue()
         self.log: list[Utterance] = []
-        self.voice_used = False
+        self.drained: list[Utterance] = []
         self.exit_requested = False
+        self.open = False             # the last utterance may not be finished yet (or its speaker is going on)
+
+    def wait_settled(self, timeout: float = 16.0) -> bool:
+        """Wait until the speaker is known to have finished. True if there is something new to read."""
+        end = time.time() + timeout
+        while self.open and not self.pending() and time.time() < end:
+            time.sleep(0.005)
+        return self.pending()
 
     def put(self, u: Utterance) -> None:
         self.log.append(u)
@@ -76,12 +111,16 @@ class Inbox:
         return not self.q.empty()
 
     def drain(self) -> list[str]:
-        out = []
+        self.drained = []
         while True:
             try:
-                out.append(self.q.get_nowait().text)
+                self.drained.append(self.q.get_nowait())
             except queue.Empty:
-                return out
+                return [u.text for u in self.drained]
+
+    def hint(self, texts: list[str]) -> str:
+        """Notes on those of the utterances just drained."""
+        return "".join(dict.fromkeys(u.hint() for u in self.drained if u.text in texts))
 
     def get(self, timeout: float | None = None) -> Utterance | None:
         try:
@@ -96,7 +135,8 @@ class Speaker:
         self.enabled = enabled and shutil.which("say") is not None
         self.voice, self.rate = voice, rate
         self._p: subprocess.Popen[bytes] | None = None
-        self.quiet_until = 0.0        # voice input ignores audio until then (avoid hearing ourselves)
+        self._ended = 0.0
+        self.text = ""                # what is being said
 
     def say(self, text: str) -> None:
         if not self.enabled or not text:
@@ -104,14 +144,20 @@ class Speaker:
         self.stop()
         self._p = subprocess.Popen(["say", "-v", self.voice, "-r", str(self.rate), text[:300]],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.quiet_until = time.time() + 0.3 + len(text) * 0.25
+        self.text = text[:300]
 
     def busy(self) -> bool:
-        return (self._p is not None and self._p.poll() is None) or time.time() < self.quiet_until
+        """Speaking, or just finished (the room still echoes)."""
+        if self._p is not None:
+            if self._p.poll() is None:
+                return True
+            self._p, self._ended = None, time.time()
+        return time.time() - self._ended < 0.3
 
     def stop(self) -> None:
         if self._p is not None and self._p.poll() is None:
             self._p.terminate()
+            self._ended = time.time()
         self._p = None
 
 
@@ -127,12 +173,18 @@ def find_whisper_model(explicit: str | None = None) -> str | None:
 
 
 class Transcriber:
-    """Local speech-to-text with whisper.cpp: a resident whisper-server if available, else whisper-cli."""
+    """Local speech-to-text with whisper.cpp: a resident whisper-server if available, else whisper-cli.
+
+    It needs the whole utterance and ~0.3 s. Used on its own on systems without helper/ears.py, else as the second
+    opinion on sentences for the cloud model: it is better at English names ("切到 Obsidian")."""
+
+    name = "whisper.cpp"
 
     def __init__(self, model: str, language: str = "zh"):
         self.model, self.language = model, language
         self.port = 0
         self._srv: subprocess.Popen[bytes] | None = None
+        self._buf: list[bytes] = []
         self._tmp = tempfile.mkdtemp(prefix="skydive-stt-")
 
     def start(self) -> None:
@@ -158,6 +210,18 @@ class Transcriber:
             self._srv.terminate()
             self._srv = None
         shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def begin(self, words: list[str]) -> None:
+        self._buf = []
+
+    def feed(self, pcm: bytes) -> None:
+        self._buf.append(pcm)
+
+    def finish(self) -> Heard:
+        return Heard(speech=self(b"".join(self._buf)))
+
+    def cancel(self) -> None:
+        self._buf = []
 
     def __call__(self, pcm: bytes) -> str:
         path = os.path.join(self._tmp, f"{uuid.uuid4().hex}.wav")
@@ -214,89 +278,178 @@ def rms(frame: bytes) -> float:
     return math.sqrt(sum(x * x for x in a) / len(a))
 
 
-class Segmenter:
-    """Energy VAD: split a 16 kHz mono s16le stream into utterances at pauses."""
+class Endpointer:
+    """Energy VAD on 30 ms frames: tells when speech starts and when it pauses."""
 
-    def __init__(self, end_silence_ms: int = 500, min_speech_ms: int = 300, max_ms: int = 15000):
-        self.end_frames = end_silence_ms // 30
-        self.min_frames = min_speech_ms // 30
-        self.max_frames = max_ms // 30
+    def __init__(self, pause_ms: int = PAUSE_MS, min_speech_ms: int = 120, max_ms: int = 15000):
+        self.pause_frames = pause_ms // FRAME_MS
+        self.min_frames = min_speech_ms // FRAME_MS
+        self.max_frames = max_ms // FRAME_MS
         self.floor = 200.0
-        self.buf: list[bytes] = []
         self.pre: list[bytes] = []
-        self.voiced = 0
-        self.silent = 0
-        self.speech = 0
+        self.voiced = self.silent = self.speech = self.length = 0
         self.active = False
 
-    def feed(self, frame: bytes) -> bytes | None:
-        """Returns a finished utterance's PCM, or None."""
+    def feed(self, frame: bytes) -> tuple[str, bytes]:
+        """("idle", b""), ("start", audio from 0.3 s before), ("audio", frame), ("pause", frame) or, if the noise was
+        too short to be a word, ("drop", b"")."""
         e = rms(frame)
         speech = e > max(400.0, self.floor * 3.5)
         if not speech:
             self.floor = 0.95 * self.floor + 0.05 * max(e, 50.0)
         if not self.active:
-            self.pre = (self.pre + [frame])[-10:]      # 300 ms pre-roll
+            self.pre = (self.pre + [frame])[-PRE_FRAMES:]     # recognisers need it: "点七" became "0.7" without
             self.voiced = self.voiced + 1 if speech else 0
-            if self.voiced >= 2:
-                self.active, self.buf, self.silent, self.speech = True, list(self.pre), 0, self.voiced
-            return None
-        self.buf.append(frame)
+            self.silent += 1
+            if self.voiced < 2:
+                return "idle", b""
+            self.active, self.silent, self.speech, self.length = True, 0, self.voiced, len(self.pre)
+            return "start", b"".join(self.pre)
         self.silent = 0 if speech else self.silent + 1
-        self.speech += 1 if speech else 0
-        if self.silent >= self.end_frames or len(self.buf) >= self.max_frames:
-            pcm, n = b"".join(self.buf), self.speech
-            self.active, self.buf, self.pre, self.voiced, self.speech = False, [], [], 0, 0
-            return pcm if n >= self.min_frames else None
-        return None
+        self.speech += speech
+        self.length += 1
+        if self.silent < self.pause_frames and self.length < self.max_frames:
+            return "audio", frame
+        self.active, self.voiced = False, 0
+        self.pre = []
+        return ("pause", frame) if self.speech >= self.min_frames else ("drop", b"")
 
 
 class VoiceInput(threading.Thread):
-    """Reads audio through ffmpeg (microphone or file), segments it and pushes transcripts into the inbox."""
+    """Listens, cuts the audio into utterances and pushes their text into the inbox.
 
-    def __init__(self, inbox: Inbox, stt: Transcriber, source: str, speaker: Speaker | None = None,
-                 log: Callable[[str], None] = print):
+    A pause of 0.2 s is enough to get the text. What happens next depends on the text: a simple command that works on
+    this screen is final at once; anything else is handed over as "more may come", so that the models can start
+    thinking, and becomes final after 0.6 s of silence. If the speaker goes on before that, the parts are joined.
+    """
+
+    def __init__(self, inbox: Inbox, stt: Any, source: Any, speaker: Speaker | None = None,
+                 log: Callable[[str], None] = print, second: Callable[[bytes], str] | None = None):
         super().__init__(daemon=True)
+        self.second = second            # a slower recogniser, asked only about sentences that go to the cloud model
+        self._pcm: list[bytes] = []     # audio since the utterance began, for `second`
         self.inbox, self.stt, self.source, self.speaker, self.log = inbox, stt, source, speaker, log
         self.finished = threading.Event()
+        self.lexicon: Callable[[], Lexicon] = Lexicon       # LiveSession replaces it by one for the current screen
+        self.echo = isinstance(source, str) and source.startswith("mic")     # the microphone also hears our own voice
         self._p: subprocess.Popen[bytes] | None = None
+        self._part: Heard | None = None         # what was said so far, while the speaker may go on
+        self._later: Utterance | None = None    # goes to the inbox when it is clear that nothing follows
+        self._over = False                      # we were talking ourselves during this utterance
 
     def _cmd(self) -> list[str]:
         common = ["-ac", "1", "-ar", str(RATE), "-f", "s16le", "-loglevel", "error", "-"]
         if self.source.startswith("mic"):
             dev = self.source.split(":", 1)[1] if ":" in self.source else "default"
             return ["ffmpeg", "-f", "avfoundation", "-i", f":{dev}", *common]
-        # a file is played in real time (-re) so it behaves like someone speaking
-        return ["ffmpeg", "-re", "-i", os.path.expanduser(self.source), *common]
+        return ["ffmpeg", "-i", os.path.expanduser(self.source), *common]
+
+    def _frames(self) -> Iterator[bytes]:
+        if not isinstance(self.source, str):
+            yield from self.source
+            return
+        self._p = subprocess.Popen(self._cmd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert self._p.stdout is not None
+        if self.echo:
+            while len(frame := self._p.stdout.read(FRAME * 2)) == FRAME * 2:
+                yield frame
+            return
+        pcm = self._p.stdout.read() + bytes(RATE * 2)          # a file: play it at the speed of speech
+        t0 = time.monotonic()
+        for i in range(0, len(pcm) - FRAME * 2 + 1, FRAME * 2):
+            time.sleep(max(0.0, t0 + (i / 2 + FRAME) / RATE - time.monotonic()))
+            yield pcm[i:i + FRAME * 2]
 
     def run(self) -> None:
-        seg = Segmenter()
         try:
-            self._p = subprocess.Popen(self._cmd(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self._listen()
         except OSError as e:
             self.log(f"!! 无法启动录音：{e}")
-            self.finished.set()
-            return
-        assert self._p.stdout is not None
-        while True:
-            frame = self._p.stdout.read(FRAME * 2)
-            if len(frame) < FRAME * 2:
-                break
-            if self.speaker is not None and self.speaker.busy() and self.source.startswith("mic"):
-                continue                                   # don't transcribe our own voice
-            pcm = seg.feed(frame)
-            if pcm is None:
-                continue
-            t_said = time.time()
-            text = self.stt(pcm)
-            if text:
-                self.log(f"🎤 {text}   (识别 {time.time() - t_said:.2f}s)")
-                self.inbox.put(Utterance(text, "voice", t_said))
-                self.inbox.voice_used = True
-        err = self._p.stderr.read().decode("utf-8", "replace").strip() if self._p.stderr else ""
-        if err and self.source.startswith("mic"):
+        except HelperError as e:
+            self.log(f"!! 语音识别中断：{e}")
+        err = self._p.stderr.read().decode("utf-8", "replace").strip() if self._p is not None and self._p.stderr else ""
+        if err and self.echo:
             self.log("!! 录音结束：" + err[:200])
+        self._settle()
         self.finished.set()
+
+    def _listen(self) -> None:
+        ep = Endpointer()
+        for frame in self._frames():
+            own = self.echo and self.speaker is not None and self.speaker.busy()
+            kind, audio = ep.feed(frame)
+            if kind == "start":
+                self._over = own
+                if self._part is None:
+                    self._pcm = []
+                self.stt.begin(self.lexicon().words)
+            self._over = self._over or (own and kind != "idle")
+            if kind in ("start", "audio", "pause"):
+                self.stt.feed(audio)
+                self._pcm.append(audio)
+            if kind == "drop":
+                self.stt.cancel()
+            elif kind == "pause":
+                t_said = time.time() - ep.silent * FRAME_MS / 1000        # before the recogniser takes its time
+                self._said(self.stt.finish(), t_said)
+            elif kind == "idle" and self._part is not None and ep.silent * FRAME_MS >= HOLD_MS:
+                self._settle()
+
+    def _said(self, heard: Heard, t_said: float) -> None:
+        lex = self.lexicon()
+        if self._over:                            # mixed with our own voice: only "stop" is reliable enough
+            cmd = lex.command(heard)
+            if cmd is None or not is_stop(cmd[0]) or cmd[0] in (self.speaker.text if self.speaker else ""):
+                return
+            if self.speaker is not None:
+                self.speaker.stop()
+        if self._part is not None:
+            heard = self._part + heard
+        cmd = lex.command(heard)
+        text = cmd[0] if cmd else lex.sentence(heard)
+        if not text:
+            return self._settle()
+        pcm, better = b"".join(self._pcm), ""
+        if self.second is not None and up_or_down(text):
+            better = self._again(pcm)               # the fast recognisers sometimes swap 上 and 下: worth 0.3 s
+            if better and up_or_down(better) != up_or_down(text):
+                cmd = lex.command(Heard(better))
+                text = cmd[0] if cmd else better
+        alt = next((t for t in heard.texts if t != text), "") if cmd is None else ""
+        u = Utterance(text, "voice", t_said, alt=alt, better=better, whole=self._part is not None)
+        if self.second is not None and cmd is None and not better:
+            u.again = partial(self._again, pcm)
+        self.log(f"🎤 {text}   （{heard.speech or heard.dictation}，说完后 {u.t_ready - t_said:.2f}s）")
+        self._later = None
+        if cmd is not None and cmd[1]:
+            self._part = None
+            self._put(u)
+            self.inbox.open = False
+        elif cmd is not None or len(text) <= 2:
+            self._part, self._later = heard, u
+        else:
+            self._part, u.more = heard, True
+            self.inbox.open = True
+            self._put(u)
+
+    def _settle(self) -> None:
+        """Nothing more came."""
+        if self._later is not None:
+            self._later.t_ready = time.time()
+            self._put(self._later)
+        self._part = self._later = None
+        self.inbox.open = False
+
+    def _again(self, pcm: bytes) -> str:
+        assert self.second is not None
+        try:
+            return self.second(pcm)
+        except (OSError, http.client.HTTPException, subprocess.SubprocessError) as e:
+            self.log(f"!! 第二识别引擎出错：{e}")
+            return ""
+
+    def _put(self, u: Utterance) -> None:
+        self.inbox.put(u)
 
     def stop(self) -> None:
         if self._p is not None and self._p.poll() is None:
@@ -413,6 +566,7 @@ class TimedEnv:
         self.env = env
         self.first_action_at: float | None = None
         self.primed: Any = None
+        self.last: Any = None           # the newest observation, whoever made it
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.env, name)
@@ -422,7 +576,8 @@ class TimedEnv:
             obs, self.primed = self.primed, None
             obs.step = step
             return obs
-        return self.env.observe(step)
+        self.last = self.env.observe(step)
+        return self.last
 
     def act(self, a: Any, obs: Any, caps: Any) -> dict[str, Any]:
         r = self.env.act(a, obs, caps)
@@ -457,6 +612,18 @@ class LiveSession:
         self.watcher = ScreenWatcher(desk, on_look=self._show_local) if watch else None
         self.memory: list[str] = []          # short summaries of finished tasks, carried into the next task
         self.reused = 0                      # commands served from the watcher's pre-captured observation
+        self.names = local.names if local is not None else Names()
+        self._lex: Lexicon | None = None
+        for src in self.sources:
+            if isinstance(src, VoiceInput):
+                src.lexicon = self.lexicon
+
+    def lexicon(self) -> Lexicon:
+        """What can be said on the current screen."""
+        obs, lex = self.env.last, self._lex
+        if lex is None or lex.obs is not obs:
+            lex = self._lex = Lexicon(obs, self.names)
+        return lex
 
     def _sources_done(self) -> bool:
         return bool(self.sources) and all(s.finished.is_set() for s in self.sources)
@@ -504,6 +671,9 @@ class LiveSession:
             acts, path = (quick_action(text, obs), "fast") if self.fast_path else (None, "fast")
             if not acts:
                 acts, path = self._ask_local(text, obs), "local"
+                if acts and u.more and self.inbox.wait_settled():
+                    self.log("    （话还没说完，按完整的一句重新判断）")
+                    continue
             if acts:
                 self.reused += cached is not None
                 ok = True
@@ -522,8 +692,8 @@ class LiveSession:
                     idle_since = time.time()
                     continue
             task = text if not self.memory else (text + "\n（此前在本次会话里：" + " ".join(self.memory[-3:]) + "）")
-            if u.source == "voice":
-                task += "\n（这条指令来自语音识别，可能有同音字错误；请按读音推测原意，例如“成以”=“乘以”。）"
+            if hint := u.hint():
+                task += "\n" + hint
             if cached is not None:
                 self.env.primed = cached        # the model's first look reuses the frame we already have
                 self.reused += 1
@@ -541,7 +711,7 @@ class LiveSession:
             spoken = {"done": res.summary, "fail": "没能完成：" + res.summary,
                       "needs_user": res.summary, "interrupted": "好的，停下了。"}.get(res.status, "")
             if self.inbox.exit_requested:      # "退出" said while the task was running
-                self.records.append(TurnRecord("退出", "voice" if self.inbox.voice_used else "stdin", "exit", "exit",
+                self.records.append(TurnRecord("退出", self.inbox.log[-1].source, "exit", "exit",
                                                None, 0.0))
                 break
             self.speaker.say(_short(spoken))
@@ -549,8 +719,10 @@ class LiveSession:
         return self.records
 
     def _show_local(self, obs: Any) -> None:
+        self.names.own(obs.pid)                 # read the app's translation tables before they are needed
+        self.env.last = obs
+        self.lexicon()
         if self.local is not None:
-            self.local.names.own(obs.pid)       # read the app's translation tables before they are needed
             self.local.offer(obs.frame)
 
     def _ask_local(self, text: str, obs: Any) -> list[Any] | None:
