@@ -18,8 +18,10 @@ from .types import Usage
 
 # Presets only fix base_url and the env var holding the key; model ids change too often to hard-code.
 # Verify base URLs against each provider's current docs; every field can be overridden in config or on the CLI.
-PRESETS: dict[str, dict[str, str]] = {
-    "deepseek":    {"base_url": "https://api.deepseek.com", "api_key_env": "DEEPSEEK_API_KEY"},
+PRESETS: dict[str, dict[str, Any]] = {
+    # `extra` goes into every request unless --extra or a profile says otherwise: thinking takes seconds per step
+    "deepseek":    {"base_url": "https://api.deepseek.com", "api_key_env": "DEEPSEEK_API_KEY",
+                    "extra": {"thinking": {"type": "disabled"}}},
     "qwen":        {"base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "api_key_env": "DASHSCOPE_API_KEY"},
     "qwen-intl":   {"base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "api_key_env": "DASHSCOPE_API_KEY"},
     "glm":         {"base_url": "https://open.bigmodel.cn/api/paas/v4", "api_key_env": "ZHIPUAI_API_KEY"},

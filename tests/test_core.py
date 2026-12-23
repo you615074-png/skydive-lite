@@ -1,6 +1,8 @@
+import argparse
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -1692,3 +1694,85 @@ def test_picture_text_is_clicked_with_the_mouse_and_graded_like_a_button():
     from skydive_lite.guard import judge
     assert "AXPictureText" not in PRESS_ROLES
     assert judge(CLICK1, _scene(role="AXPictureText", label="删除存档"), Capabilities()).level == "ask"
+
+
+# ------------------------------------------------------------------ menu bar app
+def test_actions_are_described_in_everyday_words():
+    from skydive_lite.helper.panel import plain
+    obs = _scene(role="AXButton", label="发送")
+    assert plain(CLICK1, obs) == "点“发送”"
+    assert plain(Action("type", text="你好", submit=True), obs) == "输入“你好”，回车"
+    assert plain(Action("key", text="return"), obs) == "按 回车"
+    assert plain(Action("scroll", direction="down"), obs) == "往下翻"
+    assert plain(Action("open_app", text="Safari"), obs) == "打开 Safari"
+
+
+class _FakePanel:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, ev, **kw):
+        self.sent.append((ev, kw))
+
+    def result(self, status, text):
+        self.sent.append(("result", {"text": text}))
+
+
+def _app(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from skydive_lite import app as m
+    from skydive_lite.live import Inbox, Speaker
+    monkeypatch.setattr(m, "HOME", str(tmp_path))
+    monkeypatch.setattr(m, "CHOICE", str(tmp_path / "app.json"))
+    monkeypatch.setattr(m, "ENV", str(tmp_path / ".env"))
+    monkeypatch.delenv("ZHIPUAI_API_KEY", raising=False)
+    a = argparse.Namespace(provider=None, model=None)
+    app = m.App(a, _FakePanel(), None, Inbox(), Speaker(enabled=False))
+    app.sess = SimpleNamespace(brain=None, caps=None)
+    return m, app
+
+
+def test_a_key_is_stored_only_after_it_worked_and_only_for_the_user(tmp_path, monkeypatch):
+    m, app = _app(tmp_path, monkeypatch)
+    (tmp_path / ".env").write_text("OTHER=1\nZHIPUAI_API_KEY=old\n")
+
+    def refuse(provider, model):
+        raise RuntimeError("HTTP 401: bad key")
+    app.connect = refuse
+    app.try_model("glm", "glm-v", "wrong-key")
+    assert app.panel.sent[-1] == ("setup_result", {"ok": False, "text": "API Key 不对"})
+    assert "old" in (tmp_path / ".env").read_text() and "ZHIPUAI_API_KEY" not in os.environ and app.sess.brain is None
+
+    app.connect = lambda provider, model: ("client", Capabilities(vision=True))
+    app.try_model("glm", "glm-v", "good-key")
+    assert app.panel.sent[-1][1]["ok"] is True and app.sess.brain == "client"
+    assert (tmp_path / ".env").read_text() == "OTHER=1\nZHIPUAI_API_KEY=good-key\n"
+    assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600
+    assert m.load_choice() == {"provider": "glm", "model": "glm-v"}
+    monkeypatch.delenv("ZHIPUAI_API_KEY")
+
+
+def test_a_model_without_eyes_is_refused(tmp_path, monkeypatch):
+    m, app = _app(tmp_path, monkeypatch)
+    app.connect = lambda provider, model: ("client", Capabilities(vision=False))
+    app.try_model("ollama", "text-only", "")
+    assert app.panel.sent[-1][1]["ok"] is False and "看不了图" in app.panel.sent[-1][1]["text"] and m.load_choice() == {}
+
+
+def test_panel_events_become_utterances(tmp_path, monkeypatch):
+    _, app = _app(tmp_path, monkeypatch)
+    app.on_event({"answer": "确定"})                    # nobody asked: a late click on the button does nothing
+    app.on_event({"text": "点保存"})
+    app.on_event({"stop": True})
+    got = [app.inbox.get(0.1), app.inbox.get(0.1), app.inbox.get(0.01)]
+    assert [u.text if u else None for u in got] == ["点保存", "停", None]
+
+
+def test_our_own_windows_do_not_exist_for_the_agent(monkeypatch):
+    from skydive_lite import native
+    all_windows = native.windows_front_to_back()
+    if not all_windows:
+        pytest.skip("no window server")
+    monkeypatch.setattr(native, "OURS", {all_windows[0]["pid"]})
+    assert all_windows[0]["pid"] not in {w["pid"] for w in native.windows_front_to_back()}

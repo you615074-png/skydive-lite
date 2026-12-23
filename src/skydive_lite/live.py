@@ -575,6 +575,15 @@ class ScreenWatcher(threading.Thread):
 
 
 # ------------------------------------------------------------------ session
+class NoFace:
+    """What a user interface is told (helper/panel.py). In the terminal the log lines are enough."""
+
+    def heard(self, text: str) -> None: ...
+    def acting(self, a: Any, obs: Any, at: tuple[float, float] | None) -> None: ...
+    def asked(self, question: str) -> None: ...
+    def result(self, status: str, text: str) -> None: ...
+
+
 class TimedEnv:
     """Wraps the desktop: timestamps the first action after an instruction, and serves a pre-captured observation
     to the first observe() of a task."""
@@ -584,6 +593,7 @@ class TimedEnv:
         self.first_action_at: float | None = None
         self.primed: Any = None
         self.last: Any = None           # the newest observation, whoever made it
+        self.ui: Any = NoFace()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.env, name)
@@ -597,6 +607,8 @@ class TimedEnv:
         return self.last
 
     def act(self, a: Any, obs: Any, caps: Any) -> dict[str, Any]:
+        where = getattr(self.env, "where", None)
+        self.ui.acting(a, obs, where(a, obs, caps) if where is not None else None)
         r = self.env.act(a, obs, caps)
         if self.first_action_at is None and a.kind not in ("wait", "done", "fail"):
             self.first_action_at = time.time()
@@ -618,9 +630,12 @@ class LiveSession:
     def __init__(self, brain: Any, desk: Any, caps: Any, make_cfg: Callable[[str], Any], inbox: Inbox,
                  speaker: Speaker, fast_path: bool = True, log: Callable[[str], None] = print,
                  sources: list[Any] | None = None, idle_exit_s: float | None = None, watch: bool = True,
-                 local: Any = None):
+                 local: Any = None, ui: Any = None):
+        self.ui = ui or NoFace()
+        self.attentive: Callable[[], bool] = lambda: True       # is somebody there? else the screen is left alone
         self.brain, self.caps, self.make_cfg, self.inbox, self.speaker = brain, caps, make_cfg, inbox, speaker
         self.env = TimedEnv(desk)
+        self.env.ui = self.ui
         self.fast_path, self.log = fast_path, log
         self.sources = sources or []
         self.idle_exit_s = idle_exit_s
@@ -638,6 +653,7 @@ class LiveSession:
                 src.lexicon = self.lexicon
 
     def _show_question(self, question: str) -> None:
+        self.ui.asked(question)
         if question:
             self.log("？ " + question + "（说或输入“确定”“取消”，或直接回答）")
             self.speaker.say(question)
@@ -667,7 +683,12 @@ class LiveSession:
         idle_since = time.time()
         while True:
             if self.watcher is not None:
-                self.watcher.resume()
+                if self.attentive():
+                    self.watcher.resume()
+                elif self.watcher.active.is_set():
+                    self.watcher.pause()
+                    if (eyes := getattr(self.env.env, "eyes", None)) is not None and eyes.watching:
+                        eyes.unwatch()
             u = self.inbox.get(timeout=0.2)
             if u is None:
                 idle_ok = self.idle_exit_s is None or time.time() - idle_since > self.idle_exit_s
@@ -681,7 +702,9 @@ class LiveSession:
                 break
             if is_stop(text):
                 self.records.append(TurnRecord(text, u.source, "stop", "idle", None, 0.0))
+                self.ui.result("stop", "")
                 continue
+            self.ui.heard(text)
             self.env.first_action_at = None
             t0 = u.t_said
             cached = self.watcher.pause() if self.watcher is not None else None
@@ -690,6 +713,7 @@ class LiveSession:
             except Exception as e:                  # e.g. the window cannot be captured: say so, keep the session
                 self.log(f"!! 看不到屏幕：{e}")
                 self.speaker.say("我看不到要操作的窗口。")
+                self.ui.result("error", "我看不到要操作的窗口。" + str(e)[:120])
                 self.records.append(TurnRecord(text, u.source, "model", "error", None, time.time() - t0, str(e)))
                 continue
             acts, path = (quick_action(text, obs), "fast") if self.fast_path else (None, "fast")
@@ -713,8 +737,13 @@ class LiveSession:
                 else:
                     self.records.append(rec)
                     self.memory.append(f"用户说「{text}」，已直接执行。")
+                    self.ui.result("done", "")
                     idle_since = time.time()
                     continue
+            if self.brain is None:
+                self.ui.result("fail", "这件事要用云端模型，还没有设置。从菜单栏图标的“换模型”里接一个。")
+                self.records.append(TurnRecord(text, u.source, "model", "error", None, time.time() - t0, "没有模型"))
+                continue
             task = text if not self.memory else (text + "\n（此前在本次会话里：" + " ".join(self.memory[-3:]) + "）")
             if hint := u.hint():
                 task += "\n" + hint
@@ -739,6 +768,8 @@ class LiveSession:
                                                None, 0.0))
                 break
             self.speaker.say(_short(spoken))
+            self.ui.result(res.status, spoken or {"error": "模型服务出错：" + res.summary[:160]}.get(
+                res.status, "没能完成：" + res.summary[:200]))
             idle_since = time.time()
         return self.records
 

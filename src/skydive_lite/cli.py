@@ -53,7 +53,7 @@ def make_client(a: argparse.Namespace) -> tuple[Any, dict[str, Any]]:
     local = base_url.startswith(("http://localhost", "http://127.0.0.1"))
     if not key and key_env and not local:
         raise SystemExit(f"找不到 API Key：请设置环境变量 {key_env}（或写进 ~/.config/skydive-lite/.env）")
-    extra = dict(prof.get("extra") or {})
+    extra = dict(prof.get("extra") or preset.get("extra") or {})
     if a.extra:
         extra.update(json.loads(a.extra))
     client = OpenAICompat(base_url=base_url, model=model, api_key=key, extra=extra,
@@ -339,6 +339,11 @@ def cmd_live(a: argparse.Namespace) -> None:
         desk.d.stop()
 
 
+def cmd_app(a: argparse.Namespace) -> None:
+    from .app import main as run_app
+    run_app(a)
+
+
 def add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--profile", help="~/.config/skydive-lite/config.toml 里的 profile 名")
     p.add_argument("--provider", help="预设：" + ", ".join(PRESETS))
@@ -400,6 +405,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--keep-frames", action="store_true")
     p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
     p.set_defaults(fn=cmd_live)
+
+    p = sub.add_parser("app", help="菜单栏程序：按 ⌃⇧空格 说一件事，看着它做")
+    add_model_args(p)
+    p.add_argument("--no-local", action="store_true", help="不用本地小模型")
+    p.add_argument("--steps", type=int, default=25)
+    p.add_argument("--confirm", choices=["risky", "all"], default="risky", help="哪些动作先问你：难以撤销的，或每一个")
+    p.set_defaults(fn=cmd_app)
 
     p = sub.add_parser("probe", help="探测模型能力（视觉/工具/坐标格式）")
     add_model_args(p)

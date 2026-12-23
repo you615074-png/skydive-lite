@@ -390,6 +390,9 @@ def _str(d: int, name: str) -> str:
     return buf.value.decode("utf-8", "replace") if _cf.CFStringGetCString(v, buf, 1024, _UTF8) else ""
 
 
+OURS: set[int] = set()       # processes that draw our own interface: their windows do not exist for the agent
+
+
 def windows_front_to_back() -> list[dict[str, Any]]:
     """On-screen windows in true stacking order, frontmost first (CGWindowListCopyWindowInfo).
 
@@ -405,6 +408,8 @@ def windows_front_to_back() -> list[dict[str, Any]]:
         for i in range(_cf.CFArrayGetCount(arr)):
             d = _cf.CFArrayGetValueAtIndex(arr, i)
             r = _Rect()
+            if _num(d, "kCGWindowOwnerPID") in OURS:
+                continue
             b = _cf.CFDictionaryGetValue(d, _k("kCGWindowBounds"))
             if not b or not _cg.CGRectMakeWithDictionaryRepresentation(b, ctypes.byref(r)):
                 continue
@@ -558,7 +563,7 @@ def capture(without: set[str] | frozenset[str] = frozenset()) -> Shot | None:
     """Capture the main display in pixels, leaving out the windows of the apps in `without`. None if not possible."""
     if not capture_available():
         return None
-    if without and any(w["app_name"] in without for w in windows_front_to_back()):
+    if OURS or (without and any(w["app_name"] in without for w in windows_front_to_back())):
         return _capture_without(without)
     img = _cg.CGDisplayCreateImage(_cg.CGMainDisplayID())
     return Shot(img) if img else None
@@ -574,7 +579,7 @@ def _capture_without(apps: set[str] | frozenset[str]) -> Shot | None:
     try:
         for i in range(_cf.CFArrayGetCount(infos)):
             d = _cf.CFArrayGetValueAtIndex(infos, i)
-            if _str(d, "kCGWindowOwnerName") not in apps and (n := _num(d, "kCGWindowNumber")):
+            if _str(d, "kCGWindowOwnerName") not in apps and _num(d, "kCGWindowOwnerPID") not in OURS and (n := _num(d, "kCGWindowNumber")):
                 _cf.CFArrayAppendValue(ids, n)
         img = fn(_cg.CGDisplayBounds(_cg.CGMainDisplayID()), ids, 8)
         return Shot(img) if img else None

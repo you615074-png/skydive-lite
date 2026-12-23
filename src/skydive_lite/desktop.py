@@ -766,6 +766,22 @@ class Desktop:
         # a window the user has not asked us to work in: never press it unseen
         return el if obs.in_front or el.pid in self._worked else None
 
+    def where(self, a: Action, obs: Observation, caps: Capabilities) -> tuple[float, float] | None:
+        """Screen point (in points) an action aims at, if that spot of the window can be seen by the user."""
+        if a.target is None or a.kind == "point":
+            return None
+        try:
+            x, y, _ = self.resolve(a.target, obs, caps)
+        except coords.OutOfBounds:
+            return None
+        px, py = self._pt(x, y)
+        for w in native.windows_front_to_back():
+            b = w["bounds"]
+            if w.get("app_name") not in SKIP_APPS and w.get("alpha", 1.0) > 0.05 and w.get("layer", 0) <= 101 \
+                    and b["x"] <= px < b["x"] + b["width"] and b["y"] <= py < b["y"] + b["height"]:
+                return (px, py) if w.get("pid") == obs.pid or w.get("layer") in POPUP_LAYERS else None
+        return None
+
     def uses_hands(self, a: Action, obs: Observation) -> bool:
         """Would this action move the mouse or type, i.e. get in the way of a user who is doing so?"""
         return a.kind not in ("wait", "point", "ask_user", "done", "fail") and not (
