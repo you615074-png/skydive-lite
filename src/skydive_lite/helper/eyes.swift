@@ -347,7 +347,7 @@ func menu(_ id: Int, pid: pid_t, path: [String]) {
             here = inside(here[i])
         }
         guard let item = found else { return (nil, ["result": "missing", "at": 0, "items": names(here)]) }
-        if !here.isEmpty { return (nil, ["result": "missing", "at": path.count, "items": names(here).filter { !$0.isEmpty }]) }     // a menu, not a command
+        if !here.isEmpty || path.count < 2 { return (nil, ["result": "missing", "at": path.count, "items": names(here).filter { !$0.isEmpty }]) }     // a menu, not a command
         return (one(item, "AXEnabled") as? Bool) == false ? (nil, ["result": "disabled"]) : (item, [:])
     }
     var r = find(), opened: AXUIElement?

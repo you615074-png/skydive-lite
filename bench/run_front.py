@@ -76,10 +76,12 @@ class Stage:
         self.box = (420, dh - 90 - h - 28, w, h + 28)           # low enough to lie behind the capsule
         self.win = subprocess.Popen([f"{self.tmp}/window", f"{HERE}/flows/{page}.html", title, "420", "90", str(w), str(h),
                                      f"{self.tmp}/s.json", "focus"])
-        for _ in range(20):
+        for _ in range(60):
             time.sleep(0.2)
             if front_app()[0] == self.win.pid:
                 break
+        else:
+            raise UserBack                                      # another app keeps the focus: later
         time.sleep(0.6)
         self.check()
 

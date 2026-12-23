@@ -632,26 +632,32 @@ class Agent:
         """Two-stage grounding: crop around the model's point, upscale, and ask again on the close-up."""
         if not self._refine_wanted(a, obs):
             return a, obs, ""
-        crop = self.env.zoom(obs, a.target, self.caps)   # type: ignore[attr-defined]
-        if crop is None:
-            return a, obs, ""
-        q = (f"你刚才的计划：{intent.strip()[:300]}\n你要{'输入文字前点击' if a.kind == 'type' else '点击'}的目标在下面这张"
-             f"局部放大图里（原截图上你给的位置附近）。{coord_sentence(crop.model_w, crop.model_h)}"
-             "请在这张局部图上重新精确定位目标中心，只调用一次 click。目标不在图里就调用 fail。")
-        msgs = [{"role": "system", "content": "你负责精确定位界面元素。"},
-                {"role": "user", "content": [{"type": "text", "text": q}, image_part(crop.jpeg)]}]
-        try:
-            res = self.brain.chat(msgs, tools=TOOL_SPECS if self.cfg.use_tools else None, max_tokens=400)
-        except ProviderError:
-            return a, obs, ""
-        self.usage.add(res.usage)
-        acts, _ = self._decode(res)
-        pt = next((x for x in acts if x.target is not None and x.target.is_point), None)
-        trace.write("refine", step=step, latency=round(res.latency_s, 2), answer=[x.describe() for x in acts])
-        if pt is None:
-            return a, obs, "放大复核没有给出坐标，沿用原坐标"
-        return (dataclasses.replace(a, target=pt.target), dataclasses.replace(obs, frame=crop),
-                f"放大复核：{pt.target.x:g},{pt.target.y:g}（{res.latency_s:.1f}s）")
+        why = ""
+        for frac in (0.3, 0.6):                                     # not in the close-up: once more with more around it
+            crop = self.env.zoom(obs, a.target, self.caps, frac)    # type: ignore[attr-defined]
+            if crop is None:
+                return a, obs, ""
+            q = (f"你刚才的计划：{intent.strip()[:300]}\n你要{'输入文字前点击' if a.kind == 'type' else '点击'}的目标在下面这张"
+                 f"局部放大图里（原截图上你给的位置附近）。{coord_sentence(crop.model_w, crop.model_h)}"
+                 "请在这张局部图上重新精确定位目标中心，只调用一次 click。目标不在图里就调用 fail，不要点旁边相似的。")
+            msgs = [{"role": "system", "content": "你负责精确定位界面元素。"},
+                    {"role": "user", "content": [{"type": "text", "text": q}, image_part(crop.jpeg)]}]
+            try:
+                res = self.brain.chat(msgs, tools=TOOL_SPECS if self.cfg.use_tools else None, max_tokens=400)
+            except ProviderError:
+                return a, obs, ""
+            self.usage.add(res.usage)
+            acts, _ = self._decode(res)
+            trace.write("refine", step=step, latency=round(res.latency_s, 2), answer=[x.describe() for x in acts])
+            pt = next((x for x in acts if x.target is not None and x.target.is_point), None)
+            if pt is not None:
+                return (dataclasses.replace(a, target=pt.target), dataclasses.replace(obs, frame=crop),
+                        f"放大复核：{pt.target.x:g},{pt.target.y:g}（{res.latency_s:.1f}s）")      # type: ignore[union-attr]
+            no = next((x for x in acts if x.kind == "fail"), None)
+            if no is None:
+                return a, obs, "放大复核没有给出坐标，沿用原坐标"
+            why = no.text or ""
+        raise OutOfBounds(f"没有点。放大你给的位置再看，那里没有这个目标（{why[:120]}）。请重新看截图，换一个坐标")
 
     # ---------------------------------------------------------------- helpers
     def _decode(self, res: ChatResult) -> tuple[list[Action], list[str]]:

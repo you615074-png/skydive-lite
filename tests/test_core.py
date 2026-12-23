@@ -487,6 +487,7 @@ def test_no_progress_loop_is_detected(tmp_path):
 
 
 def test_refine_replaces_point_with_zoomed_answer(tmp_path):
+    looked = []
     crop = Frame(jpeg=b"\xff\xd8z", capture_w=300, capture_h=300, model_w=768, model_h=768, offset_x=100,
                  offset_y=200, region="zoom")
 
@@ -501,7 +502,8 @@ def test_refine_replaces_point_with_zoomed_answer(tmp_path):
             o.step = step
             return o
 
-        def zoom(self, obs, target, caps):
+        def zoom(self, obs, target, caps, frac=0.3):
+            looked.append(frac)
             return crop
 
         def act(self, a, obs, caps):
@@ -518,6 +520,14 @@ def test_refine_replaces_point_with_zoomed_answer(tmp_path):
     assert res.status == "done"
     assert env.acted == ["click @384,384"] and env.frames == ["zoom"]
     assert coords.raw_to_capture(384, 384, Capabilities(), crop) == (250, 350)
+
+    # the close-up does not show the target: look wider, and if it is not there either, do not click next to it
+    no = [ChatResult("", [_tc("fail", {"reason": "图里没有 205 号"}, n)], Usage(), 0, raw_message={"content": None}) for n in (2, 3)]
+    env, brain = ZoomEnv(), ScriptBrain([replies[0], *no, replies[2]])
+    looked.clear()
+    Agent(brain, env, Capabilities(vision=True, tools=True), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None).run()
+    assert env.acted == [] and looked == [0.3, 0.6]
+    assert "没有 205 号" in json.dumps(brain.requests[-1], ensure_ascii=False)
 
 
 def test_caps_cache_is_keyed_by_codec():
