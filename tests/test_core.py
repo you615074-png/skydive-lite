@@ -1776,3 +1776,110 @@ def test_our_own_windows_do_not_exist_for_the_agent(monkeypatch):
         pytest.skip("no window server")
     monkeypatch.setattr(native, "OURS", {all_windows[0]["pid"]})
     assert all_windows[0]["pid"] not in {w["pid"] for w in native.windows_front_to_back()}
+
+
+# ------------------------------------------------------------------ interface for other agents, replay
+class _McpEnv(FakeEnv):
+    label = "下一页"
+
+    def observe(self, step):
+        o = _scene(label=self.label)
+        o.changed = False
+        return o
+
+
+def _mcp(tmp_path, monkeypatch, ask=None, connect=None, env=None):
+    import functools
+    import io
+
+    from skydive_lite import desktop, mcp
+    from skydive_lite.live import Inbox
+    monkeypatch.setattr(desktop, "screen_locked", lambda: False)
+    monkeypatch.setattr(mcp, "RunConfig", functools.partial(RunConfig, trace_dir=str(tmp_path)))
+    out = io.StringIO()
+    s = mcp.Server(env or _McpEnv(), Inbox(), connect, out, ask)
+
+    def call(*messages):
+        """Send the messages, let the worker finish, return the answers."""
+        for m in messages:
+            s.receive(json.dumps({"jsonrpc": "2.0", **m}) if isinstance(m, dict) else m)
+        s.jobs.put(None)
+        s.work()
+        got = [json.loads(ln) for ln in out.getvalue().splitlines()]
+        out.seek(0)
+        out.truncate()
+        return got
+    return s, call
+
+
+def _use(rid, name, **args):
+    return {"id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}}
+
+
+def test_mcp_handshake_and_tool_list(tmp_path, monkeypatch):
+    _, call = _mcp(tmp_path, monkeypatch)
+    hello, tools, nope, bad = call({"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                                   {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"},
+                                   {"id": 3, "method": "resources/list"}, "{broken")
+    assert hello["result"]["protocolVersion"] == "2025-03-26" and hello["result"]["serverInfo"]["name"] == "skydive-lite"
+    assert [t["name"] for t in tools["result"]["tools"]] == ["look", "act", "do_task"]
+    assert nope["error"]["code"] == -32601 and bad["error"]["code"] == -32700
+
+
+def test_mcp_act_needs_a_look_first_and_returns_the_new_state(tmp_path, monkeypatch):
+    s, call = _mcp(tmp_path, monkeypatch)
+    early, looked, done = call(_use(1, "act", commands="click #1"), _use(2, "look"), _use(3, "act", commands="click #1\nkey down"))
+    assert early["result"]["isError"] and "look" in early["result"]["content"][0]["text"]
+    assert "#1" in looked["result"]["content"][0]["text"] and looked["result"]["content"][1]["mimeType"] == "image/jpeg"
+    assert "未重复发送" not in looked["result"]["content"][0]["text"]         # there is a picture with every answer
+    assert s.desk.acted == ["click #1", "key down"] and not done["result"]["isError"]
+
+
+def test_mcp_runs_nothing_when_one_command_is_unreadable(tmp_path, monkeypatch):
+    s, call = _mcp(tmp_path, monkeypatch)
+    _, r = call(_use(1, "look"), _use(2, "act", commands="click #1\n请点击确定"))
+    assert r["result"]["isError"] and s.desk.acted == []
+
+
+def test_mcp_asks_the_person_not_the_calling_agent(tmp_path, monkeypatch):
+    env, asked = _McpEnv(), []
+    env.label = "发送"
+    for answer, acted in (("取消", []), (None, []), ("确定", ["click #1"])):
+        s, call = _mcp(tmp_path, monkeypatch, env=env, ask=lambda q, a=answer: asked.append(q) or a)
+        _, r = call(_use(1, "look"), _use(2, "act", commands="click #1\nkey down"))
+        assert s.desk.acted[:1] == acted and r["result"]["isError"] is (not acted)
+    assert len(asked) == 3 and "发送" in asked[0]
+
+
+def test_mcp_stop_ends_the_batch_and_cancelled_calls_do_not_start(tmp_path, monkeypatch):
+    from skydive_lite.live import Utterance
+    s, call = _mcp(tmp_path, monkeypatch)
+    call(_use(1, "look"))
+    s.inbox.put(Utterance("停", "esc"))
+    r, = call({"method": "notifications/cancelled", "params": {"requestId": 8}}, _use(8, "act", commands="key up"),
+              _use(9, "act", commands="click #1\nclick #1"))
+    assert r["id"] == 9 and "喊停" in r["result"]["content"][0]["text"] and s.desk.acted == []
+
+
+def test_mcp_do_task_uses_the_configured_model(tmp_path, monkeypatch):
+    brain = ScriptBrain([ChatResult("", [_tc("done", {"summary": "好了"}, 1)], Usage(1, 0, 1), 0.1, raw_message={"content": None})])
+    _, call = _mcp(tmp_path, monkeypatch, connect=lambda: (brain, Capabilities(vision=True, tools=True)))
+    r, = call(_use(1, "do_task", task="看一眼"))
+    assert r["result"]["content"][0]["text"].startswith("done：好了") and not r["result"]["isError"]
+
+
+def test_replay_page_shows_steps_questions_and_escapes_what_was_on_screen(tmp_path):
+    from skydive_lite import replay
+    f = tmp_path / "r.jsonl"
+    (tmp_path / "r-frames").mkdir()
+    (tmp_path / "r-frames" / "000.jpg").write_bytes(b"\xff\xd8x")
+    events = [{"event": "run_start", "t": 0, "task": "发邮件\n（此前…）"},
+              {"event": "response", "step": 1, "text": "<script>alert(1)</script>", "latency": 1.94},
+              {"event": "confirm", "step": 1, "question": "要点发送", "answer": "确定", "allowed": True},
+              {"event": "action", "step": 1, "action": "click #1", "result": {"ok": False, "error": "没反应"}, "ms": 8},
+              {"event": "observe", "step": 1, "ms": 364},
+              {"event": "run_end", "status": "needs_user", "summary": "要你来", "steps": 1, "seconds": 3.2}]
+    f.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + '\n{"event": "cut o')
+    page = open(replay.main(str(f), None), encoding="utf-8").read()
+    assert "<h1>发邮件</h1>" in page and "<script>alert" not in page and "等你处理" in page
+    assert "问你：要点发送" in page and "li class=no" in page and "模型 1.9 秒 · 看画面 0.4 秒" in page and "data:image/jpeg" in page

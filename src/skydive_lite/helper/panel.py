@@ -69,11 +69,12 @@ class Panel:
             raise HelperError("界面程序没有响应") from None
 
     @classmethod
-    def launch(cls, hotkey: tuple[str, int, int] = ("⌃⇧空格", 0x1200, 49)) -> Panel | None:
+    def launch(cls, hotkey: tuple[str, int, int] | None = ("⌃⇧空格", 0x1200, 49)) -> Panel | None:
+        """Without a hot key there is no menu bar icon either: only the pointer and questions."""
         cls.why = ""
         panel = None
         try:
-            argv = [build(SOURCE), hotkey[0], str(hotkey[1]), str(hotkey[2])]
+            argv = [build(SOURCE), *map(str, hotkey or ("",))]
             panel = cls.__new__(cls)
             panel.__init__(argv)
             return panel

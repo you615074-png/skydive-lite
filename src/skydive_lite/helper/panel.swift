@@ -402,7 +402,8 @@ final class Menu: NSObject, NSMenuDelegate {
     @objc func settings() { send(["settings": true]) }
     @objc func quit() { send(["quit": true]); DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(0) } }
 }
-let menu = Menu()
+let quiet = CommandLine.arguments.count > 1 && CommandLine.arguments[1].isEmpty      // only the pointer and questions
+let menu = quiet ? nil : Menu()
 
 func handle(_ m: [String: Any]) {
     let text = m["text"] as? String ?? ""
@@ -431,6 +432,7 @@ func handle(_ m: [String: Any]) {
         setup.providers = m["providers"] as? [[String: Any]] ?? []; setup.pick = m["pick"] as? String ?? ""; setup.name = m["model"] as? String ?? ""; setup.key = ""; setup.say = ""; setup.good = false; setup.testing = false
         setupWindow.setContentSize(setupWindow.contentView!.fittingSize); setupWindow.center(); NSApp.activate(ignoringOtherApps: true); setupWindow.makeKeyAndOrderFront(nil)
     case "setup_result": setup.testing = false; setup.good = m["ok"] as? Bool ?? false; setup.say = text; if setup.good { setup.key = "" }
+    case "hide": capsule.clear(); capsule.hide()
     case "open": capsule.show(typing: true)
     case "look": NSApp.appearance = NSAppearance(named: text == "dark" ? .darkAqua : .aqua)
     case "aside": capsule.aside(); send(["aside": true])
@@ -447,7 +449,7 @@ InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
 }, 1, &spec, nil, nil)
 let mods = CommandLine.arguments.count > 2 ? UInt32(CommandLine.arguments[2]) ?? 0 : UInt32(controlKey | shiftKey)
 let code = CommandLine.arguments.count > 3 ? UInt32(CommandLine.arguments[3]) ?? 49 : 49
-let registered = RegisterEventHotKey(code, mods, EventHotKeyID(signature: OSType(0x534B5944), id: 1), GetApplicationEventTarget(), 0, &hot) == noErr
+let registered = !quiet && RegisterEventHotKey(code, mods, EventHotKeyID(signature: OSType(0x534B5944), id: 1), GetApplicationEventTarget(), 0, &hot) == noErr
 send(["hello": true, "hotkey": registered])
 
 Thread {

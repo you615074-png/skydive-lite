@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -344,6 +345,19 @@ def cmd_app(a: argparse.Namespace) -> None:
     run_app(a)
 
 
+def cmd_mcp(a: argparse.Namespace) -> None:
+    from .mcp import main as serve
+    serve(a)
+
+
+def cmd_replay(a: argparse.Namespace) -> None:
+    from .replay import main as replay
+    out = replay(a.trace, a.out)
+    print(out)
+    if not a.no_open:
+        subprocess.run(["open", out])
+
+
 def add_model_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--profile", help="~/.config/skydive-lite/config.toml 里的 profile 名")
     p.add_argument("--provider", help="预设：" + ", ".join(PRESETS))
@@ -412,6 +426,16 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--steps", type=int, default=25)
     p.add_argument("--confirm", choices=["risky", "all"], default="risky", help="哪些动作先问你：难以撤销的，或每一个")
     p.set_defaults(fn=cmd_app)
+
+    p = sub.add_parser("mcp", help="给 Claude Code、Codex 等其他 agent 用的接口（MCP，stdio）")
+    add_model_args(p)
+    p.set_defaults(fn=cmd_mcp)
+
+    p = sub.add_parser("replay", help="把一次运行的记录变成网页：看到什么、想了什么、点了哪里")
+    p.add_argument("trace", nargs="?", help="运行记录 .jsonl；不写就用最近一次")
+    p.add_argument("-o", "--out", help="网页存到哪里")
+    p.add_argument("--no-open", action="store_true", help="只生成，不打开")
+    p.set_defaults(fn=cmd_replay)
 
     p = sub.add_parser("probe", help="探测模型能力（视觉/工具/坐标格式）")
     add_model_args(p)
