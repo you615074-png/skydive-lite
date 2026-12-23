@@ -1918,3 +1918,29 @@ def test_install_does_not_touch_an_app_of_the_same_name_that_is_not_ours(tmp_pat
     with pytest.raises(SystemExit, match="没有动它"):
         bundle.install(str(tmp_path))
     assert (c / "Info.plist").exists()
+
+
+@pytest.mark.parametrize(("spoil", "mode", "measured"), [(0, "norm1000", True), (200, "pixel", False)])
+def test_two_good_answers_are_enough_to_know_the_coordinate_convention(monkeypatch, spoil, mode, measured):
+    """A small local model answers only half of the questions; both answers hit when read as 0-1000."""
+    import random
+    truths, asked = {}, []
+
+    def answer(client, png, prompt, tools=None):
+        asked.append(1)
+        if len(asked) > 2:
+            return "", []
+        x, y = truths[re.search(r"（(\w+)）", prompt)[1]]
+        return f"click @{x / 1.28 + spoil * (len(asked) == 2):.0f},{y / 0.72:.0f}", []
+    monkeypatch.setattr("skydive_lite.probe._ask", answer)
+    import skydive_lite.probe as m
+    rect = m.Canvas.rect
+
+    def spy(self, x, y, w, h, rgb):
+        for name, col in m.COLORS.items():
+            if rgb == col:
+                truths[name] = (x + w / 2, y + h / 2)
+        rect(self, x, y, w, h, rgb)
+    monkeypatch.setattr(m.Canvas, "rect", spy)
+    caps, _ = probe_grounding(None, random.Random(5), 1280, 720, lambda s: None)
+    assert caps.coord_mode == mode and (caps.grounding_err_px is not None) is measured

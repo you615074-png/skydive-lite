@@ -4,6 +4,7 @@ Uses synthetic images built locally with random content, so a model cannot pass 
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -157,7 +158,7 @@ def probe_grounding(client: OpenAICompat, rng: random.Random, img_w: int, img_h:
         if xy:
             outs.append((xy, truth[name]))
     caps = Capabilities()
-    if len(outs) < 3:
+    if len(outs) < 2:
         caps.notes.append(f"grounding: only {len(outs)}/4 parseable answers")
         caps.coord_mode, caps.grounding_err_px = "pixel", None
         return caps, calls
@@ -168,11 +169,10 @@ def probe_grounding(client: OpenAICompat, rng: random.Random, img_w: int, img_h:
         return sum(ds) / len(ds), inside
 
     cands: dict[str, tuple[float, float]] = {m: coords.convention_scale(m, img_w, img_h) for m in coords.CONVENTIONS}
-    try:
-        cands["fitted"] = (coords.fit_scale([(o[0], t[0]) for o, t in outs]),
-                           coords.fit_scale([(o[1], t[1]) for o, t in outs]))
-    except ValueError:
-        pass
+    if len(outs) >= 3:
+        with contextlib.suppress(ValueError):
+            cands["fitted"] = (coords.fit_scale([(o[0], t[0]) for o, t in outs]),
+                               coords.fit_scale([(o[1], t[1]) for o, t in outs]))
     scored = {m: (*err(*s), s) for m, s in cands.items()}
     # prefer a named convention when it is (almost) as good as the free fit
     best_named = min((m for m in scored if m != "fitted"), key=lambda m: scored[m][0])
@@ -180,6 +180,9 @@ def probe_grounding(client: OpenAICompat, rng: random.Random, img_w: int, img_h:
     if "fitted" in scored and scored["fitted"][0] < scored[best_named][0] * 0.6 and scored[best_named][1] < len(outs):
         best = "fitted"
     e, inside, (sx, sy) = scored[best]
+    if len(outs) < 3 and inside < len(outs):            # two answers prove a convention only if both hit their squares
+        caps.notes.append("grounding: only 2/4 parseable answers, and they do not agree on a convention")
+        return caps, calls
     caps.coord_mode, caps.grounding_err_px = best, round(e, 1)
     caps.coord_sx, caps.coord_sy = sx / img_w, sy / img_h     # stored relative to image size
     caps.notes.append(f"grounding: mode={best} mean_err={e:.1f}px inside={inside}/{len(outs)} "
