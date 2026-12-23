@@ -36,7 +36,8 @@ def _fn(name: str, desc: str, props: dict[str, Any], required: list[str] | None 
 TOOL_SPECS: list[dict[str, Any]] = [
     _fn("click", "单击一个元素或坐标。", {**_TARGET_PROPS,
         "button": {"type": "string", "enum": ["left", "right"]},
-        "count": {"type": "integer", "description": "1=单击，2=双击"}}),
+        "count": {"type": "integer", "description": "1=单击，2=双击"},
+        "small": {"type": "boolean", "description": "用坐标点很小的目标（不到约 30 像素），或同类目标挤在一起时填 true，程序会放大后再点准"}}),
     _fn("type", "输入文字。给了目标就先点击它再输入。", {**_TARGET_PROPS,
         "text": {"type": "string"},
         "submit": {"type": "boolean", "description": "输入后是否按回车"}}, ["text"]),
@@ -48,6 +49,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
     _fn("drag", "从一个位置拖到另一个位置。", {
         "from_element": {"type": "integer"}, "from_x": {"type": "number"}, "from_y": {"type": "number"},
         "to_element": {"type": "integer"}, "to_x": {"type": "number"}, "to_y": {"type": "number"}}),
+    _fn("menu", "选屏幕顶部菜单栏里的一项（截图里看不到菜单栏）。写完整路径；子菜单继续用 > 往下写。", {
+        "path": {"type": "string", "description": "如 Format > Make Plain Text"}}, ["path"]),
     _fn("open_app", "打开或切换到一个应用（应用名或 bundle id）。", {"name": {"type": "string"}}, ["name"]),
     _fn("wait", "等待界面加载。", {"ms": {"type": "integer"}}, ["ms"]),
     _fn("point", "只在屏幕上指出一个位置给用户看，不点击。用户问“在哪里”“怎么弄”时用。", {**_TARGET_PROPS,
@@ -109,7 +112,14 @@ def decode_tool_call(name: str, args: dict[str, Any] | str, call_id: str | None 
             raise DecodeError("click needs element or x,y")
         count = int(args.get("count") or 1)
         kind = "right_click" if args.get("button") == "right" else ("double_click" if count >= 2 else "click")
-        return Action(kind, target=t, call_id=call_id)
+        return Action(kind, target=t, small=bool(args.get("small")), call_id=call_id)
+    if n == "menu":
+        path = args.get("path") or args.get("text")
+        if isinstance(path, list):
+            path = " > ".join(map(str, path))
+        if not path:
+            raise DecodeError("menu needs path")
+        return Action("menu", text=str(path), call_id=call_id)
     if n in ("double_click", "right_click"):
         t = _target(args)
         if t is None:
@@ -170,10 +180,12 @@ LINE_PROTOCOL_HELP = """每行一条命令，只写命令本身：
   click #12            单击编号 12 的元素（优先用编号）
   click @640,300       单击截图坐标 (640,300)
   click #12 x2         双击；click #12 right 右键
+  click @640,300 small 目标很小或挤在一起时加 small，程序会放大后再点准
   type #3 "北京天气" enter   点击 #3 后输入文字并回车（#3 和 enter 都可省略）
   key cmd+s            按键/快捷键（return, escape, tab, space, up, down, cmd+a, =, + ...）
   scroll #5 down 3     在 #5 处向下滚 3 格（目标可省略）
   drag #4 -> @800,200  拖拽
+  menu Format > Make Plain Text   选屏幕顶部菜单栏里的一项（截图里看不到菜单栏）
   open "Safari"        打开/切换应用
   wait 1000            等待毫秒
   point #12 "点这里"    只指给用户看，不点击
@@ -213,7 +225,8 @@ def _string_arg(rest: str) -> tuple[str, str]:
     return rest, ""
 
 
-_CLICK = re.compile(r"^(click|double_click|right_click|tap)\s+" + _tgt_re("a") + r"(?:\s+(?P<mod>x2|right|double))?\s*$", re.IGNORECASE)
+_CLICK = re.compile(r"^(click|double_click|right_click|tap)\s+" + _tgt_re("a") + r"(?:\s+(?P<mod>x2|right|double))?(?P<small>\s+small)?\s*$", re.IGNORECASE)
+_MENU = re.compile(r"^menu\s+(?P<rest>.+)$", re.IGNORECASE)
 _TYPE = re.compile(r"^type(?:\s+" + _tgt_re("a") + r")?\s+(?P<rest>.+)$", re.IGNORECASE)
 _KEY = re.compile(r"^(?:key|press|hotkey)\s+(?P<combo>\S+)\s*$", re.IGNORECASE)
 _SCROLL = re.compile(r"^scroll(?:\s+" + _tgt_re("a") + r")?\s+(?P<dir>up|down|left|right)(?:\s+(?P<n>\d+))?\s*$", re.IGNORECASE)
@@ -250,7 +263,9 @@ def decode_line(line: str) -> Action | None:
             kind = "double_click"
         elif mod == "right":
             kind = "right_click"
-        return Action(kind, target=_mk_target(m, "a"))
+        return Action(kind, target=_mk_target(m, "a"), small=bool(m.group("small")))
+    if m := _MENU.match(s):
+        return Action("menu", text=_string_arg(m.group("rest"))[0].strip())
     if m := _FUNC.match(s):
         k = m.group("k").lower()
         kind = {"left_double": "double_click", "right_single": "right_click"}.get(k, k)
@@ -301,7 +316,7 @@ def decode_text(text: str) -> tuple[list[Action], list[str]]:
     body = blocks[-1] if blocks else text
     actions: list[Action] = []
     bad: list[str] = []
-    cmd_word = re.compile(r"^(click|double_click|right_click|tap|type|key|press|hotkey|scroll|drag|open|open_app|"
+    cmd_word = re.compile(r"^(click|double_click|right_click|tap|type|key|press|hotkey|scroll|drag|menu|open|open_app|"
                           r"launch|wait|point|ask|ask_user|done|fail)\b", re.IGNORECASE)
     for raw in body.splitlines():
         a = decode_line(raw)

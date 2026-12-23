@@ -431,7 +431,7 @@ def test_guard_detects_captcha_payment_and_system_prompt():
     assert "系统权限" in detect_blocker(Observation(**base, system_prompt="UserNotificationCenter"))
     assert "验证" in detect_blocker(Observation(**base, window_title="百度安全验证"))
     el = Element(idx=1, role="AXTextField", label="Card number", value=None, frame=(0, 0, 10, 10))
-    assert "支付" in detect_blocker(Observation(**base, elements=[el]))
+    assert "付款" in detect_blocker(Observation(**base, elements=[el]))
     ok = Element(idx=1, role="AXButton", label="7", value=None, frame=(0, 0, 10, 10))
     assert detect_blocker(Observation(**base, elements=[ok], window_title="Calculator")) == ""
 
@@ -1082,7 +1082,7 @@ def test_hidden_window_is_only_pressed_when_already_working_in_it(eyes, monkeypa
     obs.in_front = False                                      # the user is in their chat, this window lies behind
     a = Action("click", target=Target(element=1))
     assert d._press(a, obs) is None
-    d._worked.add(20)
+    d._worked[20] = float('inf')
     assert d._press(a, obs)["via"] == "press" and not clicks
 
 
@@ -1093,7 +1093,7 @@ def test_working_app_is_preferred_when_user_returns_to_chat(monkeypatch):
     monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: wins)
     d = dk.Desktop.__new__(dk.Desktop)
     assert d.front_window(10)["app_name"] == "Google Chrome"
-    d._worked = {20}
+    d._worked = {20: float('inf')}
     w = d.front_window(10)
     assert w["app_name"] == "Calculator" and w["_not_front"]
 
@@ -1511,11 +1511,17 @@ def _dialog(o, moved=True):
 @pytest.mark.parametrize("action,scene,level", [
     # clicks: buttons that send, delete, install ... in Chinese and English
     *[(CLICK1, {"label": t}, "ask") for t in (
-        "删除", "移到废纸篓", "清空回收站", "发送", "提交", "确认下单", "立即支付", "退出登录", "不保存", "允许", "安装", "格式化",
-        "卸载此应用", "转账", "Delete", "Send", "Move to Trash", "Sign Out", "Log out", "Don’t Save", "Install", "Allow",
-        "Empty Trash", "Place order", "Send message to Bob from accounting", "Unsubscribe")],
+        "删除", "移到废纸篓", "清空回收站", "发送", "提交", "下单", "支付", "退出登录", "不保存", "允许", "安装", "格式化",
+        "卸载此应用", "转账", "续费", "订阅", "退款", "取消订单", "解散群聊", "清除聊天记录", "Deploy", "Refund", "Delete", "Send", "Move to Trash", "Sign Out", "Log out", "Don’t Save", "Install", "Allow",
+        "Empty Trash", "Checkout", "Send message to Bob from accounting", "Unsubscribe")],
     *[(CLICK1, {"label": t}, "ok") for t in ("保存", "取消", "下一步", "搜索", "打开", "Cancel", "Next", "Search", "7", "Play",
-                                             "Sender", "Postcard")],
+                                             "Sender", "Postcard", "发布会回顾", "安装说明", "支付宝", "Order history", "删除记录",
+                                             "清除", "Installation guide")],
+    # the last step of a payment is never pressed, whoever agrees
+    *[(CLICK1, {"label": t}, "deny") for t in ("立即支付", "确认付款", "提交订单", "Pay now", "Place your order")],
+    (CLICK1, {"label": "支付方式"}, "ok"), (CLICK1, {"label": "Format", "role": "AXMenuBarItem"}, "ok"),
+    (Action("menu", text="文件 > 移到废纸篓"), {}, "ask"), (Action("menu", text="Format > Make Plain Text"), {}, "ok"),
+    (Action("type", target=Target(element=1), text="123456"), {"role": "AXTextField", "label": "短信验证码"}, "deny"),
     (CLICK1, {"label": "删除", "role": "AXMenuItem"}, "ask"),
     (CLICK1, {"label": "删除", "role": "AXStaticText"}, "ask"),
     # a headline that talks about deleting is not a delete button
@@ -2111,7 +2117,7 @@ def _page_desk(monkeypatch, page):
 
 def test_what_is_there_now_counts_not_what_the_picture_showed(tmp_path, monkeypatch):
     from skydive_lite.agent import Trace
-    d, did = _page_desk(monkeypatch, _Page(("AXButton", "立即付款")))
+    d, did = _page_desk(monkeypatch, _Page(("AXButton", "删除全部")))
     obs = dataclasses.replace(_scene(label="下一步"), pid=20)
     at = Action("click", target=Target(x=80, y=70))
     caps = Capabilities(coord_mode="pixel")
@@ -2119,10 +2125,10 @@ def test_what_is_there_now_counts_not_what_the_picture_showed(tmp_path, monkeypa
     agent = Agent(None, d, caps, RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
     agent.ask = lambda q: asked.append(q) or "取消"
     agent._execute(at, obs, "点下一步", Trace(agent.cfg), 1)
-    assert "立即付款" in asked[0] and not did                       # the model's click: the user is asked about the new button
+    assert "删除全部" in asked[0] and not did                       # the model's click: the user is asked about the new button
     r = d.act(at, obs, caps)
-    assert not r["ok"] and "立即付款" in r["error"] and not did      # changed after that: refused
-    assert d.act(dataclasses.replace(at, cleared=("要点「Safari」里的“立即付款”",)), obs, caps)["ok"] and did == ["click"]
+    assert not r["ok"] and "删除全部" in r["error"] and not did      # changed after that: refused
+    assert d.act(dataclasses.replace(at, cleared=("要点「Safari」里的“删除全部”",)), obs, caps)["ok"] and did == ["click"]
     d.eyes.now = ("AXLink", "下一步")
     assert d.act(at, obs, caps)["ok"]
 
@@ -2293,3 +2299,211 @@ def test_a_control_can_be_called_by_the_beginning_of_its_text():
     assert quick_action("点李娜", obs("李娜娜的相册")) is None                          # another word
     assert quick_action("点删除", obs("删除 全部邮件")) is None                         # more than was said
     assert quick_action("点Alice", obs("Alice", "Alice", "Alice: Details")) is None     # which one? not a third
+
+
+# ------------------------------------------------------------------ found by the second acceptance run (2026-12-23)
+
+def test_a_window_nobody_mentioned_does_not_leave_the_computer(tmp_path, monkeypatch):
+    """The user talks to us from their chat or terminal; behind it is some private page."""
+    from skydive_lite import desktop as dk
+    wins = [{"window_id": 1, "pid": 10, "app_name": "Claude", "layer": 0, "bounds": _b(0, 0, 800, 600)},
+            {"window_id": 2, "pid": 20, "app_name": "Chrome", "layer": 0, "title": "我的账户", "bounds": _b(0, 0, 800, 600)},
+            {"window_id": 3, "pid": 30, "app_name": "Notes", "layer": 0, "bounds": _b(0, 0, 800, 600)}]
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: wins)
+    monkeypatch.setattr(dk, "front_app", lambda: (10, "Claude"))
+    d = dk.Desktop(dk.CuaDriver(), with_elements=False)
+    monkeypatch.setattr(d, "_behind_frame", lambda w: frame())
+    monkeypatch.setattr(d, "screenshot", lambda region=None: frame())
+    obs = d.observe(0)
+    assert obs.uninvited and obs.frame is not None and obs.others == ["Chrome", "Notes"]      # fine for on-device use
+    brain = ScriptBrain([ChatResult("", [_tc("fail", {"reason": "x"}, 1)], Usage(), 0, raw_message={})])
+    Agent(brain, d, Capabilities(tools=True, vision=True), RunConfig(task="点下一步", trace_dir=str(tmp_path)), log=lambda s: None).run()
+    sent = json.dumps(brain.requests, ensure_ascii=False)
+    assert "image_url" not in sent and "我的账户" not in sent and "Chrome、Notes" in sent and "open_app" in sent
+    d._worked[20] = dk.time.monotonic()
+    assert not d.observe(1).uninvited                                    # we have been working in it just now
+    d._worked[20] -= 301
+    assert d.observe(2).uninvited                                        # another request, much later
+    monkeypatch.setattr(dk, "front_app", lambda: (20, "Chrome"))
+    assert not d.observe(3).uninvited
+
+
+@pytest.mark.parametrize("texts,stops", [
+    ([("AXStaticText", "有效期至 2026-12-31"), ("AXButton", "领取")], False),                       # a coupon
+    ([("AXStaticText", "【某某】您的验证码是 384756，5 分钟内有效")], False),                        # a message
+    ([("AXLink", "人机验证是怎么工作的：从 captcha 的历史讲起，到为什么今天越来越多的网站开始放弃它，一篇文章全部讲清楚，附图三十张")], False),
+    ([("AXStaticText", "支持信用卡卡号支付")], False),
+    ([("AXTextField", "银行卡号")], True), ([("AXTextField", "CVV")], True),
+    ([("AXPictureText", "Card number"), ("AXPictureText", "Expiry date")], True),                # a form without controls
+    ([("AXStaticText", "请拖动滑块完成拼图")], True), ([("AXCheckBox", "I'm not a robot")], True),
+])
+def test_only_real_payment_forms_and_captchas_stop_the_work(texts, stops):
+    from skydive_lite.guard import detect_blocker
+    o = Observation(step=0, frame=frame(), elements=[Element(i, r, t, None, (0, 30 * i, 90, 20)) for i, (r, t) in enumerate(texts, 1)])
+    assert bool(detect_blocker(o)) is stops
+
+
+def test_buttons_that_only_say_yes_are_judged_by_what_they_do():
+    ask = _scene(label="确定")
+    ask.elements.append(Element(2, "AXStaticText", "清除后聊天记录将永久消失", None, (60, 40, 200, 20)))
+    assert _level(CLICK1, ask) == "ask"
+    o = _scene(label="确定")
+    o.elements.append(Element(2, "AXStaticText", "预订 5 楼会议室", None, (60, 40, 200, 20)))
+    assert _level(CLICK1, o) == "ok" and _level(CLICK1, o, plan="点确定，永久删除这段聊天") == "ask"
+    assert _level(CLICK1, _scene(label="➤"), plan="点击发送按钮，把消息发给赵敏") == "ask"
+    assert _level(CLICK1, _scene(label="➤"), plan="点箭头看下一张") == "ok"
+    assert _level(CLICK1, _scene(label="搜索"), plan="点搜索，提交关键词") == "ok"
+    assert _level(Action("key", text="return"), _scene(), plan="按回车发送消息") == "ask"
+
+
+class _Talk:
+    """A live session on a fixed screen."""
+
+    def __init__(self, tmp_path, obs, said, brain=None, **cfg):
+        from skydive_lite.live import Inbox, LiveSession, Speaker, Utterance
+        self.env = FakeEnv()
+        self.env.observe = lambda step: dataclasses.replace(obs, step=step)
+        self.box = Inbox()
+        self.asked = []
+        said, get = [Utterance(t, "text") for t in said], self.box.get
+
+        def one_by_one(timeout=None):                   # nobody says the next thing before the answer to the last one
+            if not self.box.pending() and said:
+                self.box.put(said.pop(0))
+            return get(timeout=timeout)
+        self.box.get = one_by_one
+        self.sess = LiveSession(brain, self.env, Capabilities(tools=True),
+                                lambda t: RunConfig(task=t, trace_dir=str(tmp_path), **cfg), self.box, Speaker(enabled=False),
+                                log=lambda s: None, watch=False)
+        self.box.on_ask = lambda q: q and self.asked.append(q)
+        self.records = self.sess.run()
+
+
+def test_a_button_named_by_the_user_is_asked_about_too(tmp_path):
+    o = _scene(label="删除")
+    t = _Talk(tmp_path, o, ["点删除", "确定", "退出"])
+    assert t.env.acted == ["click #1"] and len(t.asked) == 1 and "删除" in t.asked[0]
+    t = _Talk(tmp_path, o, ["点删除", "先别删", "退出"])
+    assert t.env.acted == [] and t.records[0].status == "interrupted"
+    t = _Talk(tmp_path, _scene(label="下一页"), ["点下一页", "取消", "退出"], confirm_all=True)
+    assert t.env.acted == [] and len(t.asked) == 1                       # "--confirm all" means all
+    t = _Talk(tmp_path, _scene(label="下一页"), ["点下一页", "退出"])
+    assert t.env.acted == ["click #1"] and not t.asked
+
+
+def test_a_new_wish_instead_of_yes_or_no_is_not_lost(tmp_path):
+    o = _scene(label="删除")
+    o.elements.append(Element(2, "AXButton", "下一页", None, (300, 300, 60, 30)))
+    t = _Talk(tmp_path, o, ["点删除", "点下一页", "退出"])
+    assert t.env.acted == ["click #2"]
+
+
+def test_stop_is_a_button_when_nothing_is_running(tmp_path):
+    t = _Talk(tmp_path, _scene(label="Stop", app="Clock"), ["停止", "点Stop", "停止", "退出"])
+    assert [r.path for r in t.records] == ["stop", "fast", "fast", "exit"]        # nothing seen yet the first time
+    assert _Talk(tmp_path, _scene(label="下一页"), ["点下一页", "停止", "退出"]).records[1].path == "stop"
+
+
+def test_continue_takes_up_a_task_the_user_was_needed_for(tmp_path):
+    o = _scene("AXTextField", "银行卡号")
+    end = ChatResult("", [_tc("done", {"summary": "好了"}, 1)], Usage(), 0, raw_message={})
+    t = _Talk(tmp_path, o, ["看看有没有优惠", "继续", "退出"], brain=ScriptBrain([end]))
+    assert [r.status for r in t.records] == ["needs_user", "done", "exit"]
+
+
+def test_scrolling_needs_no_model():
+    from skydive_lite.intent import quick_action
+    for said, way, n in (("往下翻", "down", 8), ("向上滚一点", "up", 3), ("再往下翻一页", "down", 8), ("往右滑", "right", 8)):
+        a, = quick_action(said, None)
+        assert (a.kind, a.direction, a.amount) == ("scroll", way, n)
+    assert [a.direction for a in quick_action("翻到最下面", None)] == ["down"] * 4
+    assert quick_action("回到顶部", None)[0].direction == "up"
+    assert quick_action("按end", None) == [Action("key", text="end")]
+    assert quick_action("往下翻，找到望远镜", None) is None and quick_action("翻到第三页", None) is None
+
+
+def test_menu_items_are_chosen_by_path(monkeypatch):
+    a = decode_tool_call("menu", {"path": "Format > Make Plain Text"})
+    assert a == decode_line("menu Format > Make Plain Text") == Action("menu", text="Format > Make Plain Text")
+    page = _Page()
+    d, _ = _page_desk(monkeypatch, page)
+    obs, caps = dataclasses.replace(_scene(app="TextEdit"), pid=20), Capabilities()
+    asked = []
+    page.menu = lambda pid, path: asked.append((pid, path)) or {"result": "done"}
+    assert d.act(a, obs, caps)["ok"] and asked == [(20, ["Format", "Make Plain Text"])]
+    page.menu = lambda pid, path: {"result": "missing", "at": 1, "items": ["Font", "Text"]}
+    assert "Font、Text" in d.act(a, obs, caps)["error"]
+    page.menu = lambda pid, path: {"result": "disabled"}
+    assert "灰" in d.act(a, obs, caps)["error"]
+
+
+def test_what_was_typed_is_read_back(monkeypatch):
+    from skydive_lite import desktop as dk
+    page = _Page(focus={"role": "AXTextField", "value": "8"})
+    d, did = _page_desk(monkeypatch, page)
+    monkeypatch.setattr(dk.native, "type_text", lambda t, halt=None: True)
+    obs, caps = dataclasses.replace(_scene("AXTextField", "搜索"), pid=20), Capabilities()
+    r = d.act(Action("type", text="86+58"), obs, caps)
+    assert r["ok"] and "8" in r["note"]
+    r = d.act(Action("type", text="86+58", submit=True), obs, caps)
+    assert not r["ok"] and did == []                                     # Return is not pressed on something else
+    page.focus["value"] = "¥ 86 + 58"
+    assert "note" not in d.act(Action("type", text="86+58"), obs, caps)
+    page.focus = {"role": "AXButton", "value": "0"}
+    assert "note" not in d.act(Action("type", text="86+58"), obs, caps)  # a calculator: no field to compare with
+
+
+def test_unknown_keys_say_so_and_common_names_work(monkeypatch):
+    from skydive_lite import native
+    assert native.parse_combo("cmd+shift+slash") == (["cmd", "shift"], "/")
+    d, _ = _page_desk(monkeypatch, _Page())
+    monkeypatch.setattr(native, "key", lambda c: (_ for _ in ()).throw(ValueError("不支持的按键 'hyper'")))
+    assert "不支持" in d.act(Action("key", text="hyper"), dataclasses.replace(_scene(), pid=20), Capabilities())["error"]
+
+
+def test_a_floating_window_of_somebody_else_is_not_clicked(monkeypatch):
+    from skydive_lite import desktop as dk
+    d, did = _page_desk(monkeypatch, _Page())
+    d._front_pid = 20
+    monkeypatch.setattr(dk.native, "display_points", lambda: (1920.0, 1080.0))
+    safari = {"window_id": 1, "pid": 20, "app_name": "Safari", "layer": 0, "bounds": _b(0, 0, 1000, 800)}
+    quit_ = {"window_id": 2, "pid": 9, "app_name": "loginwindow", "layer": 8, "bounds": _b(0, 0, 400, 400)}
+    obs, caps = dataclasses.replace(_scene(label="下一步"), pid=20), Capabilities()
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: [quit_, safari])
+    assert "挡住" in d.act(CLICK1, obs, caps)["error"] and not did
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: [{**quit_, "bounds": _b(0, 0, 1920, 1080)}, safari])
+    assert d.act(CLICK1, obs, caps)["ok"]                                # a transparent layer over everything
+
+
+def test_small_targets_get_a_closer_look(tmp_path):
+    a = decode_line("click @640,300 small")
+    assert a.small and decode_tool_call("click", {"x": 640, "y": 300, "small": True}).small
+    env = FakeEnv()
+    env.zoom = lambda *x: None
+    ag = Agent(None, env, Capabilities(vision=True), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    o = dataclasses.replace(env.observe(0), frame=dataclasses.replace(frame(), region="window"))
+    assert ag._refine_wanted(a, o) and not ag._refine_wanted(dataclasses.replace(a, small=False), o)
+
+
+def test_a_model_server_does_not_outlive_us(tmp_path):
+    import subprocess
+    import sys
+
+    from skydive_lite import tether
+    p = tether.start(["sleep", "60"])
+    assert p.poll() is None
+    tether.end(p)
+    assert p.returncode is not None
+    # killed the hard way: the child goes, too
+    out = subprocess.run([sys.executable, "-c", ("import os, sys, subprocess, time\nfrom skydive_lite import tether\n"
+                          f"p = tether.start(['sh', '-c', 'echo $$ > {tmp_path}/pid; exec sleep 60'])\n"
+                          f"while not os.path.exists('{tmp_path}/pid') or not open('{tmp_path}/pid').read(): time.sleep(0.02)\n"
+                          "os.kill(os.getpid(), 9)")], env={**os.environ, "PYTHONPATH": "src"})
+    assert out.returncode == -9
+    pid = int((tmp_path / "pid").read_text())
+    for _ in range(100):
+        if subprocess.run(["ps", "-p", str(pid)], capture_output=True).returncode:
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("still running")

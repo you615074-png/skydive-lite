@@ -122,6 +122,8 @@ KEY_ALIASES = {"command": "cmd", "⌘": "cmd", "meta": "cmd", "super": "cmd", "c
                "opt": "option", "⌥": "option", "⇧": "shift", "enter": "return", "esc": "escape",
                "backspace": "delete", "del": "delete", "page_up": "pageup", "page_down": "pagedown",
                "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+               "slash": "/", "question": "?", "backslash": "\\", "comma": ",", "period": ".", "dot": ".", "semicolon": ";",
+               "quote": "'", "grave": "`", "backquote": "`", "tilde": "~", "bracketleft": "[", "bracketright": "]",
                "plus": "+", "minus": "-", "equal": "=", "equals": "=", "spacebar": "space", "回车": "return"}
 
 
@@ -272,11 +274,13 @@ def type_text(text: str, halt: Callable[[], bool] | None = None) -> bool:
         if i:
             key("shift+return")                       # a new line, not "send"
         raw = line.encode("utf-16-le")
+        # Calculators, games and shortcuts take one character per key press and ignore the rest of the event
+        step = 2 if len(line) <= 200 and line.isascii() else 32
         n = 0
         while n < len(raw):
             if halt is not None and halt():
                 return False
-            end = min(n + 32, len(raw))               # macOS drops everything after ~20 characters of one event
+            end = min(n + step, len(raw))              # macOS drops everything after ~20 characters of one event
             if end < len(raw) and 0xD8 <= raw[end - 1] <= 0xDB:
                 end -= 2                              # keep both halves of an emoji together
             chunk = raw[n:end]

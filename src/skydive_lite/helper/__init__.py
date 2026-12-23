@@ -256,6 +256,11 @@ class Eyes:
         r = self.call("at", timeout=0.7, x=float(x), y=float(y), pid=pid)
         return r.get("role", ""), r.get("name", "")
 
+    def menu(self, pid: int, path: list[str]) -> dict[str, Any]:
+        """Choose an item of an app's menu bar. result: done | unsure | disabled | unsupported | missing (then "items"
+        is what there is at level "at")."""
+        return self.call("menu", timeout=6.0, pid=pid, path=path)
+
     def press(self, token: str) -> str:
         """done | unsure (delivered, no answer) | gone (control disappeared) | unsupported (nothing happened)."""
         return self.call("press", token=token)["result"]

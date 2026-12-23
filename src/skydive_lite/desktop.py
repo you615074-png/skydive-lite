@@ -11,10 +11,10 @@ import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, ClassVar
 
 from . import coords, native
-from .guard import HARMLESS_APPS, RISKY, SENSITIVE_APPS, controls_at, redact, risky_control
+from .guard import HARMLESS_APPS, RISKY, SENSITIVE_APPS, TEXT_ROLES, controls_at, redact, risky_control
 from .helper import Eyes, HelperError
 from .imaging import changed_pixels, crop_png, model_size, png_size, thumbnail, to_model_jpeg
 from .types import Action, Capabilities, Element, Frame, NeedsUser, Observation, Target
@@ -252,14 +252,15 @@ class Desktop:
     overlay: Any = None
     halt: Callable[[], bool] | None = None      # has the user called a stop? asked while typing long texts
     eyes: Eyes | None = None
-    _worked: set[int] | frozenset[int] = frozenset()
+    _worked: ClassVar[dict[int, float]] = {}    # apps this session operates: process id -> when it last did
+    _menus: ClassVar[list[str]] = []            # menu bar of the window just read
 
     def __init__(self, driver: CuaDriver, max_edge: int = 1280, min_edge: int = 768, with_elements: bool = True,
                  dry_run: bool = False, view: str = "window", use_native: bool = True,
                  protect: set[str] | None = None, eyes: Eyes | None = None):
         self.d = driver
         self.eyes = eyes                              # resident helper; None -> screenshots + cua-driver only
-        self._worked = set()                          # apps this session has already operated (process ids)
+        self._worked = {}
         self._acted_at = 0.0
         self._pressed: tuple[Any, ...] | None = None  # control pressed since the last look
         self._deaf: set[tuple[Any, ...]] = set()      # controls that ignore background presses: use the mouse
@@ -446,7 +447,7 @@ class Desktop:
             if mine:
                 return mine[0]
             # the user went back to their chat/terminal: stay with the app we were working in
-            if (busy := [w for w in normal if w.get("pid") in self._worked]):
+            if (busy := [w for w in normal if self._ours(w.get("pid"))]):
                 return {**busy[0], "_not_front": True}
             if normal:
                 # front app has no window (e.g. TextEdit after closing its last document): what the user sees is
@@ -459,6 +460,11 @@ class Desktop:
                 and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60 and w.get("app_name") not in SKIP_APPS
                 and w.get("app_name") not in self.protect]
         return max(mine, key=lambda w: w.get("z_index") or 0) if mine else None
+
+    def _ours(self, pid: int | None) -> bool:
+        """Have we been working in this app just now? Then it stays in view while the user is in another one. Not for
+        long: by the next request the window may show something that is none of our business."""
+        return pid is not None and time.monotonic() - self._worked.get(pid, -1e9) < 300
 
     def _with_popups(self, win: dict[str, Any], pid: int | None) -> dict[str, float]:
         """Window bounds grown to include the same app's open menus, popovers and floating panels,
@@ -529,7 +535,7 @@ class Desktop:
             # loading pages: ignore spinners, want half a second of calm; after any other action, enough calm to
             # not catch a page that has only dimmed so far (the model would spend a whole turn waiting)
             calm = ((0.5, 3.0, True) if self._patient else (QUIET_AFTER_ACTION, 1.2, False) if self._acted else
-                    (0.1, 1.0, False))
+                    (0.1, 0.4, False))                 # first look at a page that never stands still: do not wait for it
             frame = self._stream_frame(wins, region, *calm)
             if frame is None and behind and self.eyes is not None and self.eyes.can_see:
                 time.sleep(0.5)                        # another recorder just started; there is no other way to see this window
@@ -593,7 +599,7 @@ class Desktop:
                                                    f"截图是它后面最上层的窗口，属于「{win.get('app_name')}」；"
                                                    + ("你正在后台操作它：按钮、菜单、链接用编号点击即可，不会打扰用户；"
                                                       "需要输入文字或按键时才用 open_app 切过去。）"
-                                                      if win.get("pid") in self._worked and self.eyes is not None else
+                                                      if self._ours(win.get("pid")) and self.eyes is not None else
                                                       "要操作某个应用请先用 open_app 切换过去。）"))
         elif win is not None and win.get("_not_front"):
             note = (note + " " if note else "") + (f"（前台应用「{app}」当前没有可见窗口。截图是屏幕最上层的窗口，"
@@ -607,6 +613,13 @@ class Desktop:
         obs.pid = (win or {}).get("pid") or pid
         obs.shown_app = (win or {}).get("app_name") or app
         obs.in_front = not (win or {}).get("_not_front")
+        obs.menus, self._menus = self._menus, []
+        # in view only because nothing of the front app is: the window of whoever happens to be behind it
+        if self.view == "window" and only is None and (win is None or win.get("_not_front")) and not self._ours(obs.pid):
+            obs.uninvited = True
+            obs.others = list(dict.fromkeys(
+                w["app_name"] for w in native.windows_front_to_back() if w.get("layer") == 0 and w["bounds"]["width"] >= 80
+                and w["bounds"]["height"] >= 60 and w.get("app_name") not in SKIP_APPS and w.get("app_name") not in self.protect))
         if raw:
             sw, sh = self.screen_px
             obs.elements = select_elements(raw, self.pt_to_px, sw, sh, win.get("pid") or pid)  # type: ignore[union-attr]
@@ -623,7 +636,9 @@ class Desktop:
         wpid = win.get("pid") or pid
         if self.eyes is not None and self.eyes.can_press:
             with contextlib.suppress(HelperError):
-                return self.eyes.elements(wpid, win["window_id"], win["bounds"])["elements"]
+                r = self.eyes.elements(wpid, win["window_id"], win["bounds"])
+                self._menus = r.get("menus", [])
+                return r["elements"]
         st = self._window_state(wpid, win["window_id"])
         if st.get("elements") or not str(st.get("degraded_reason", "")).startswith("ax_window_unresolved"):
             return st.get("elements", [])
@@ -720,7 +735,7 @@ class Desktop:
             pid, front = front_app()
             if front and (front.lower() == name.lower() or name.lower() in front.lower()):
                 if pid:
-                    self._worked.add(pid)
+                    self._worked[pid] = time.monotonic()
                 return {"ok": True, "front": front}
             time.sleep(0.15)
         return {"ok": True, "front": front_app()[1], "note": "应用已启动，但前台应用名与请求不同"}
@@ -756,6 +771,11 @@ class Desktop:
                 return w
         return None
 
+    @staticmethod
+    def screen_area() -> float:
+        w, h = native.display_points()
+        return float(w * h) or 1e12
+
     def protected_at(self, x: float, y: float) -> str:
         """Name of the protected app whose window is topmost at capture pixel (x, y), else ""."""
         w = self.window_at(x, y)
@@ -780,7 +800,10 @@ class Desktop:
                 return {"ok": False, "error": f"这个位置是用户自己在用的「{name}」窗口，受保护，不会点击。"
                                              "请先用 open_app 切到要操作的应用。"}
             # the picture this was decided on is older than the screen: somebody switched windows since
-            if (w is not None and self.view == "window" and obs.pid and w.get("layer") == 0
+            # (a floating panel or dialog of somebody else counts; a sheet of glass over the whole screen does not)
+            b = (w or {}).get("bounds", {})
+            solid = w is not None and (w.get("layer") == 0 or b["width"] * b["height"] < 0.5 * self.screen_area())
+            if (w is not None and solid and self.view == "window" and obs.pid
                     and w.get("pid") not in (obs.pid, self._front_pid) and not any(h in name for h in PANEL_HINTS)):
                 return {"ok": False, "error": f"那个位置现在被「{name}」的窗口挡住了，没有点。请看新截图再决定"}
         if a.kind in ("key", "type", "scroll") and not pts:
@@ -840,7 +863,7 @@ class Desktop:
                 or not (el.token or "").startswith("e") or not el.enabled or self._key_of(el) in self._deaf):
             return None
         # a window the user has not asked us to work in: never press it unseen
-        return el if obs.in_front or el.pid in self._worked else None
+        return el if obs.in_front or self._ours(el.pid) else None
 
     def where(self, a: Action, obs: Observation, caps: Capabilities) -> tuple[float, float] | None:
         """Screen point (in points) an action aims at, if that spot of the window can be seen by the user."""
@@ -860,7 +883,7 @@ class Desktop:
 
     def uses_hands(self, a: Action, obs: Observation) -> bool:
         """Would this action move the mouse or type, i.e. get in the way of a user who is doing so?"""
-        return a.kind not in ("wait", "point", "ask_user", "done", "fail") and not (
+        return a.kind not in ("wait", "point", "ask_user", "menu", "done", "fail") and not (
             a.kind == "click" and self._pressable(a, obs) is not None)
 
     def _press(self, a: Action, obs: Observation) -> dict[str, Any] | None:
@@ -887,6 +910,44 @@ class Desktop:
         self._pressed = key
         return {"ok": True, "target": desc, "via": "press"}
 
+    def _typed_otherwise(self, text: str) -> str | None:
+        """What the text field holds instead of the text just typed; None: it is there, or the app does not say."""
+        def plain(s: str) -> str:
+            return "".join(c for c in s.lower() if c.isalnum())
+        want = plain(text[-200:])
+        if self.eyes is None or not self.eyes.can_press or not want:
+            return None
+        end, value = time.monotonic() + 0.4, ""
+        with contextlib.suppress(HelperError):
+            while time.monotonic() < end:                   # fields of web pages report it a moment later
+                f = self.eyes.focused()
+                value = f.get("value") or ""
+                if f.get("role") not in TEXT_ROLES or not value or want in plain(value):
+                    return None
+                time.sleep(0.05)
+        return value[-60:] or None
+
+    def _menu(self, path: str, obs: Observation) -> dict[str, Any]:
+        steps = [s for s in re.split(r"\s*(?:>|→|›)\s*", path.strip()) if s]
+        if self.dry_run:
+            return {"ok": True, "dry_run": f"menu {path}"}
+        if self.eyes is None or not self.eyes.can_press or not obs.pid:
+            return {"ok": False, "error": "这里用不了 menu，请改用快捷键"}
+        try:
+            r = self.eyes.menu(obs.pid, steps)
+        except HelperError as e:
+            return {"ok": False, "error": f"选了菜单，但没有得到确认（{e}），请看新截图确认结果"}
+        what = r.get("result")
+        if what in ("done", "unsure"):
+            return {"ok": True, "target": f"菜单 {' > '.join(steps)}"}
+        if what == "disabled":
+            return {"ok": False, "error": f"菜单项“{steps[-1]}”现在是灰的，用不了（可能要先选中内容）"}
+        if what == "missing":
+            at, items = r.get("at", 0), "、".join(r.get("items", [])[:40])
+            under = f"“{' > '.join(steps[:at])}”里" if at else "菜单栏里"
+            return {"ok": False, "error": (f"{under}没有“{steps[at]}”。" if at < len(steps) else "要选到具体的一项。") + f"{under}有：{items}"}
+        return {"ok": False, "error": "这一项选不了，请改用快捷键"}
+
     def act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
         self._acted_at = time.monotonic()
         if a.kind not in ("wait", "point", "done", "fail") and not obs.system_prompt and not self.dry_run \
@@ -900,7 +961,7 @@ class Desktop:
         if r is None:
             r = self._act(a, obs, caps)
         if r.get("ok") and obs.in_front and obs.pid and a.kind not in ("done", "fail", "wait", "open_app", "point"):
-            self._worked.add(obs.pid)
+            self._worked[obs.pid] = time.monotonic()
         return r
 
     def _act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
@@ -936,11 +997,13 @@ class Desktop:
                 try:
                     native.key(a.text or "")
                     return {"ok": True, "via": "native"}
-                except ValueError:
-                    pass              # unknown key name: let cua-driver try its own vocabulary
+                except ValueError as e:
+                    return {"ok": False, "error": str(e)}
             r = self.d.call("press_key", {"key": key, "modifiers": mods, "scope": "desktop",
                                           "delivery_mode": "foreground", "session": s})
             return _checked(r)
+        if a.kind == "menu":
+            return self._menu(a.text or "", obs)
         if a.kind == "drag":
             x1, y1, d1 = self.resolve(a.target, obs, caps)    # type: ignore[arg-type]
             x2, y2, d2 = self.resolve(a.target2, obs, caps)   # type: ignore[arg-type]
@@ -1005,6 +1068,10 @@ class Desktop:
                                                        "delivery_mode": "foreground", "session": s}))
             if not r["ok"]:
                 return {**r, "target": desc}
+            if (other := self._typed_otherwise(a.text or "")) is not None:
+                if a.submit:
+                    return {"ok": False, "target": desc, "error": f"输入后框里是“{other}”，和要输入的不一样，所以没有按回车"}
+                r["note"] = f"注意：输入后框里是“{other}”，和要输入的不一样"
             if a.submit:
                 time.sleep(0.08)
                 if fast:
@@ -1012,7 +1079,7 @@ class Desktop:
                 else:
                     self.d.call("press_key", {"key": "return", "scope": "desktop", "delivery_mode": "foreground",
                                               "session": s})
-            return {"ok": True, "target": desc}
+            return {"ok": True, "target": desc, **({"note": r["note"]} if "note" in r else {})}
         return {"ok": False, "error": f"不支持的动作 {a.kind}"}
 
 

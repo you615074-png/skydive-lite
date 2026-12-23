@@ -34,10 +34,11 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 
+from . import tether
 from .guard import detect_blocker, judge
 from .hear import Heard, Lexicon, up_or_down
 from .helper import HelperError
-from .intent import is_exit, is_stop, quick_action
+from .intent import is_exit, is_stop, names_a_button, quick_action, yes_or_no
 from .names import Names
 from .types import Capabilities
 
@@ -110,6 +111,13 @@ class Inbox:
             self.exit_requested = True
         self.q.put(u)
 
+    def say(self, text: str) -> None:
+        """Something the user said that nobody has dealt with yet, e.g. a new wish in place of a yes or no."""
+        u = next((u for u in reversed(self.log) if u.text == text), None) or Utterance(text, "text")
+        with self.q.mutex:
+            self.q.queue.appendleft(u)                  # before anything said after it
+            self.q.not_empty.notify()
+
     def pending(self) -> bool:
         return not self.q.empty()
 
@@ -160,6 +168,7 @@ class Speaker:
         self._p: subprocess.Popen[bytes] | None = None
         self._ended = 0.0
         self.text = ""                # what is being said
+        self.interrupted = False      # did the last stop() cut us short?
 
     def say(self, text: str) -> None:
         if not self.enabled or not text:
@@ -178,8 +187,9 @@ class Speaker:
         return time.time() - self._ended < 0.3
 
     def stop(self) -> None:
-        if self._p is not None and self._p.poll() is None:
-            self._p.terminate()
+        self.interrupted = self._p is not None and self._p.poll() is None
+        if self.interrupted:
+            self._p.terminate()             # type: ignore[union-attr]
             self._ended = time.time()
         self._p = None
 
@@ -217,9 +227,8 @@ class Transcriber:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        self._srv = subprocess.Popen([exe, "-m", self.model, "-l", self.language, "--host", "127.0.0.1",
-                                      "--port", str(self.port), "-nt"],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._srv = tether.start([exe, "-m", self.model, "-l", self.language, "--host", "127.0.0.1",
+                                  "--port", str(self.port), "-nt"])
         for _ in range(100):                       # model load: ~1-3 s
             try:
                 with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
@@ -230,7 +239,7 @@ class Transcriber:
 
     def close(self) -> None:
         if self._srv is not None:
-            self._srv.terminate()
+            tether.end(self._srv)
             self._srv = None
         shutil.rmtree(self._tmp, ignore_errors=True)
 
@@ -654,6 +663,7 @@ class LiveSession:
         self.reused = 0                      # commands served from the watcher's pre-captured observation
         self.names = local.names if local is not None else Names()
         self._lex: Lexicon | None = None
+        self.paused: tuple[str, str] | None = None      # a task handed to the user, and why: "继续" takes it up again
         self.hands: Any = None               # native.UserInput
         inbox.on_ask = self._show_question
         for src in self.sources:
@@ -708,7 +718,7 @@ class LiveSession:
             if is_exit(text):
                 self.records.append(TurnRecord(text, u.source, "exit", "exit", None, 0.0))
                 break
-            if is_stop(text):
+            if is_stop(text) and not names_a_button(text, self._screen_now()):
                 self.records.append(TurnRecord(text, u.source, "stop", "idle", None, 0.0))
                 self.ui.result("stop", "")
                 continue
@@ -728,15 +738,27 @@ class LiveSession:
                 self.ui.result("error", "我看不到要操作的窗口。" + str(e)[:120])
                 self.records.append(TurnRecord(text, u.source, "model", "error", None, time.time() - t0, str(e)))
                 continue
+            again, self.paused = self.paused, None
+            waived = ""
+            if again is not None and text in CONTINUE:              # the user has dealt with it, or sees no problem
+                text, waived = again
             acts, path = (_as_said(quick_action(text, obs)), "fast") if self.fast_path else (None, "fast")
+            careful = getattr(self.make_cfg(text), "confirm_all", False)
             if obs.system_prompt:                   # permission dialogs are the user's own; the agent loop says so
                 acts = None
-            elif not acts and not getattr(self.make_cfg(text), "confirm_all", False):
+            elif not acts and not careful:
                 acts, path = self._ask_local(text, obs), "local"
                 if acts and u.more and self.inbox.wait_settled():
                     self.log("    （话还没说完，按完整的一句重新判断）")
                     continue
                 if acts and self.inbox.stopped():
+                    continue
+            if acts and path == "fast":
+                acts, no = self._ask_first(acts, obs, text, careful)
+                if no:
+                    self.records.append(TurnRecord(text, u.source, path, "interrupted", None, time.time() - t0, no))
+                    self.ui.result("interrupted", no)
+                    self.log("    " + no)
                     continue
             if acts:
                 self.reused += cached is not None
@@ -768,6 +790,7 @@ class LiveSession:
                 self.reused += 1
             cfg = self.make_cfg(task)
             agent = Agent(self.brain, self.env, self.caps, cfg, log=self.log)
+            agent.waived = waived
             agent.inbox, agent.ask, agent.hands = self.inbox, self.inbox.ask, self.hands
             if self.fast_path:
                 agent.quick = self._quick
@@ -775,6 +798,8 @@ class LiveSession:
             rec = TurnRecord(text, u.source, "model", res.status, _since(self.env.first_action_at, t0),
                              time.time() - t0, res.summary)
             self.records.append(rec)
+            if res.status == "needs_user":
+                self.paused = (text, res.summary)
             if res.summary:
                 self.memory.append(f"任务「{text[:30]}」{res.status}：{res.summary[:80]}")
             spoken = {"done": res.summary, "fail": "没能完成：" + res.summary,
@@ -788,6 +813,31 @@ class LiveSession:
                 res.status, "没能完成：" + res.summary[:200]))
             idle_since = time.time()
         return self.records
+
+    def _screen_now(self) -> Any:
+        """The controls we know of, unless the user has just interrupted our own voice: then "停" is about that."""
+        return None if self.speaker.interrupted else self.env.last
+
+    def _ask_first(self, acts: list[Any], obs: Any, text: str, careful: bool) -> tuple[list[Any] | None, str]:
+        """The rules for what needs a yes also hold for a button the user names: it may do more than they think, and it
+        may have been misheard. Returns the actions as agreed, or why they are not done."""
+        out = []
+        for a in acts:
+            v = judge(a, obs, self.caps or Capabilities(), text)
+            if v.level == "deny":
+                return None, v.why.split("请调用")[0].rstrip("，。 ") + "。"
+            named = a.kind == "key" and not careful         # "按回车": there is nothing to misunderstand
+            if (v.level == "ask" and not named) or careful:
+                why = v.why or "要执行：" + text
+                answer = self.inbox.ask(why + "，可以吗？")
+                yes = yes_or_no(answer) if answer is not None else None
+                if not yes:
+                    if answer is not None and yes is None:
+                        self.inbox.say(answer)              # they want something else: that comes next
+                    return None, "没有执行：" + ("你没有同意。" if answer is not None else "没有得到回答。")
+                a = replace(a, cleared=(*a.cleared, why))
+            out.append(a)
+        return out, ""
 
     def _show_local(self, obs: Any) -> None:
         self.names.own(obs.pid)                 # read the app's translation tables before they are needed
@@ -816,6 +866,9 @@ class LiveSession:
         acts = _as_said(quick_action(text, obs))
         if not acts or obs.system_prompt:
             return None
+        careful = getattr(self.make_cfg(text), "confirm_all", False)
+        if careful or any(a.kind != "key" and judge(a, obs, self.caps or Capabilities(), text).level != "ok" for a in acts):
+            return None                         # the agent that is working takes it up, and asks
         lines = []
         for a in acts:
             r = self.env.act(a, obs, self.caps)
@@ -824,6 +877,9 @@ class LiveSession:
             if not r.get("ok"):
                 break
         return "；".join(lines)
+
+
+CONTINUE = {"继续", "继续做", "接着做", "继续吧", "接着来", "continue", "go on"}
 
 
 def _as_said(acts: list[Any] | None) -> list[Any] | None:

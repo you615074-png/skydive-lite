@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -376,6 +378,9 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    for s in (signal.SIGTERM, signal.SIGHUP):               # end as if by Ctrl-C: helpers and model servers go, too
+        with contextlib.suppress(ValueError):               # (not in the main thread)
+            signal.signal(s, lambda n, f: sys.exit(128 + n))
     ap = argparse.ArgumentParser(prog="skydive-lite", description="让任意 OpenAI 兼容的视觉模型看屏幕、操作 Mac")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -394,7 +399,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--trace-dir")
     p.add_argument("--permission-mode", default="standard", choices=["standard", "unrestricted"])
     p.add_argument("--refine", choices=["auto", "on", "off"], default="auto",
-                   help="坐标点击前放大局部再定位一次：auto=仅整屏模式")
+                   help="坐标点击前放大局部再定位一次：auto=整屏模式，或模型说目标很小时")
     p.add_argument("--no-native", action="store_true", help="不直接发系统输入事件，全部走 cua-driver（慢）")
     p.add_argument("--no-helper", action="store_true", help="不用常驻小程序（视频流、后台点击），退回逐张截图")
     p.add_argument("--no-guard", action="store_true", help="关闭系统弹窗/验证码/支付页面的自动停止（不建议）")

@@ -52,7 +52,7 @@ class OneWindow:
                 key=lambda w: w["bounds"]["width"] * w["bounds"]["height"], default=None)
         if w is None:
             raise WindowGone
-        self.desk._worked.add(self.pid)
+        self.desk._worked[self.pid] = float("inf")
         o = self.desk.observe(step, only=w)
         o.app, o.in_front, o.note = o.shown_app, True, ""
         return o

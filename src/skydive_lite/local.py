@@ -32,6 +32,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from . import tether
 from .desktop import PRESS_ROLES
 from .guard import RISKY
 from .intent import _CN_DIGITS, LABEL_SYNONYMS
@@ -153,11 +154,10 @@ class Server:
             port = s.getsockname()[1]
         w, mm = (os.path.join(MODEL_DIR, n) for n in FILES)
         n = str(self.image_tokens)
-        self._p = subprocess.Popen(
+        self._p = tether.start(
             ["llama-server", "-m", w, "--mmproj", mm, "--host", "127.0.0.1", "--port", str(port), "-c", "12288", "-np", "2",
              "-ngl", "99", "--jinja", "--image-min-tokens", n, "--image-max-tokens", n, "--checkpoint-min-step", "0",
-             "--ctx-checkpoints", "4", "--cache-ram", "0", "--no-webui"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             "--ctx-checkpoints", "4", "--cache-ram", "0", "--no-webui"])
         end = time.monotonic() + timeout
         while time.monotonic() < end and self._p.poll() is None:
             with contextlib.suppress(OSError, http.client.HTTPException):
@@ -175,11 +175,7 @@ class Server:
     def stop(self) -> None:
         self.port = 0
         if self._p is not None:
-            self._p.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                self._p.wait(timeout=3)
-            if self._p.poll() is None:
-                self._p.kill()
+            tether.end(self._p)
             self._p = None
 
 

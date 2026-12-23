@@ -21,6 +21,7 @@ KEY_NAMES = {
     "回车": "return", "确认键": "return", "enter": "return", "return": "return", "退出键": "escape", "esc": "escape",
     "escape": "escape", "空格": "space", "删除": "delete", "退格": "delete", "tab": "tab", "制表": "tab",
     "上": "up", "下": "down", "左": "left", "右": "right", "全选": "cmd+a", "复制": "cmd+c", "粘贴": "cmd+v",
+    "翻页键": "pagedown", "end": "end", "home": "home", "pagedown": "pagedown", "pageup": "pageup",
     "撤销": "cmd+z", "保存": "cmd+s", "关闭窗口": "cmd+w", "新建": "cmd+n", "刷新": "cmd+r",
 }
 # common Chinese names for English UI labels (used only for exact matches)
@@ -33,8 +34,11 @@ LABEL_SYNONYMS = {
     "取消": ["cancel"], "确定": ["ok", "done"], "好": ["ok"], "保存": ["save"], "删除": ["delete"], "关闭": ["close"],
     "打开": ["open"], "下一步": ["next", "continue"], "继续": ["continue"], "返回": ["back"], "搜索": ["search"],
     "新建文稿": ["new document"], "不保存": ["don't save", "delete"], "百分号": ["percent", "%", "百分比"],
-    "小数点": ["point", ".", "点"],
+    "小数点": ["point", ".", "点"], "停止": ["stop"], "暂停": ["pause"],
 }
+_WAYS = {"上": "up", "下": "down", "左": "left", "右": "right"}
+_SCROLL = re.compile(r"(?:再)?(?:往|向|朝)?(上|下|左|右)(?:面|边)?(?:翻|滚|滑|拉|拖)(?:动)?(?:屏幕|页面)?(一?页|一?屏|一?点|一些|很多|多一点)?")
+_TO_END = re.compile(r"(?:一直)?(?:翻|滚|滑|拉|回)(?:动)?(?:到|回)?(?:页面|网页)?(?:的)?(?:最)?(底部?|底下|下面|末尾|顶部?|顶端|上面|开头)")
 STOP_WORDS = {"停", "停止", "停下", "别动", "暂停", "stop", "取消任务", "算了", "停停停", "停停", "先停",
               "住手", "别点了", "别弄了", "不要动", "不要点了"}
 EXIT_WORDS = {"退出", "结束会话", "再见", "exit", "quit"}
@@ -74,6 +78,12 @@ def yes_or_no(text: str) -> bool | None:
     if t in NO_WORDS or is_stop(t) or re.fullmatch(r"(还是|先)*(别|不要|不用|不)(发|删|点|按|动|做|弄|提交|安装|退出)?(送|除)?了?", t):
         return False
     return True if t in YES_WORDS else None
+
+
+def names_a_button(text: str, obs: Observation | None) -> bool:
+    """"停止" while a stopwatch is running on the screen means its button. (Only asked when no task is running.)"""
+    return obs is not None and normalize(text).lower() in STOP_WORDS \
+        and find_element(obs, normalize(text), pressable_only=True) is not None
 
 
 def is_exit(text: str) -> bool:
@@ -130,9 +140,14 @@ def quick_action(text: str, obs: Observation | None) -> list[Action] | None:
     if re.match(r"^(?:请|帮我)?\s*(?:输入|打字|键入)", raw):       # typed text may itself contain commas
         body = _after_verb(raw)
         return [Action("type", text=body)] if body else None
+    t = fix_slips(normalize(raw))
+    if m := _SCROLL.fullmatch(t):
+        n = {"点": 3, "多": 20, "很": 20}.get((m.group(2) or "").lstrip("一")[:1], 8)
+        return [Action("scroll", direction=_WAYS[m.group(1)], amount=n)]
+    if m := _TO_END.fullmatch(t):
+        return [Action("scroll", direction="up" if m.group(1)[0] in "顶上开" else "down", amount=30)] * 4
     if not raw or _COMPOUND.search(raw.strip("，。,. ")):
         return None
-    t = fix_slips(normalize(raw))
     if m := re.fullmatch(r"(?:打开|启动|切换到|切到)\s*(.+)", t):
         name = m.group(1).strip()
         app = APP_NAMES.get(name.lower()) or APP_NAMES.get(name)

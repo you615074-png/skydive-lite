@@ -297,14 +297,46 @@ func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, b
     }
     // open menus: the menu bar (always listed, like cua-driver does) and context menus hang off the application
     let everywhere = CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5)
-    if let bar = one(app, "AXMenuBar") {
-        for item in one(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? [] {
-            if (one(item, "AXSelected") as? Bool) == true { walk(item, 0, everywhere) }
-        }
+    var menus: [String] = []
+    for item in menuBar(app) {
+        menus.append(text(one(item, "AXTitle")))
+        if (one(item, "AXSelected") as? Bool) == true { walk(item, 0, everywhere) }
     }
     for c in one(app, "AXChildren") as? [AXUIElement] ?? [] where text(one(c, "AXRole")) == "AXMenu" { walk(c, 0, everywhere) }
     lists.append((listGen, els)); if lists.count > 4 { lists.removeFirst() }
-    reply(id, ["ok": true, "elements": out, "truncated": cut, "ms": Date().timeIntervalSince(t0) * 1000])
+    reply(id, ["ok": true, "elements": out, "menus": menus.filter { !$0.isEmpty }, "truncated": cut, "ms": Date().timeIntervalSince(t0) * 1000])
+}
+
+/// The menus of an app, without the Apple menu (shut down, log out, ... are nobody's business here).
+func menuBar(_ app: AXUIElement) -> [AXUIElement] {
+    guard let bar = one(app, "AXMenuBar"), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return [] }
+    return Array((one(bar as! AXUIElement, "AXChildren") as? [AXUIElement] ?? []).dropFirst())
+}
+/// Choose an item of the menu bar by its path. The menu does not have to be open for that, nor the app in front.
+func menu(_ id: Int, pid: pid_t, path: [String]) {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 1.0)
+    func plain(_ s: String) -> String { s.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…:：")) }
+    var here = menuBar(app), found: AXUIElement?
+    for (n, want) in path.enumerated() {
+        let names = here.map { text(one($0, "AXTitle")) }, w = plain(want)
+        var hits = names.indices.filter { plain(names[$0]) == w }
+        if hits.isEmpty, !w.isEmpty { hits = names.indices.filter { plain(names[$0]).hasPrefix(w) } }
+        guard let i = hits.first, hits.count == 1 || plain(names[i]) == w else {
+            return reply(id, ["result": "missing", "at": n, "items": names.filter { !$0.isEmpty }])
+        }
+        found = here[i]
+        if n < path.count - 1 {
+            here = (one(here[i], "AXChildren") as? [AXUIElement] ?? []).flatMap { one($0, "AXChildren") as? [AXUIElement] ?? [] }
+        }
+    }
+    guard let item = found, path.count > 1 else { return reply(id, ["result": "missing", "at": 0, "items": here.map { text(one($0, "AXTitle")) }.filter { !$0.isEmpty }]) }
+    if (one(item, "AXEnabled") as? Bool) == false { return reply(id, ["result": "disabled"]) }
+    if let sub = one(item, "AXChildren") as? [AXUIElement], !sub.isEmpty {        // a submenu, not a command
+        return reply(id, ["result": "missing", "at": path.count, "items": sub.flatMap { one($0, "AXChildren") as? [AXUIElement] ?? [] }.map { text(one($0, "AXTitle")) }.filter { !$0.isEmpty }])
+    }
+    let r = AXUIElementPerformAction(item, kAXPressAction as CFString)
+    reply(id, ["result": r == .success ? "done" : r == .cannotComplete ? "unsure" : "unsupported", "err": Int(r.rawValue)])
 }
 
 func listed(_ token: String) -> AXUIElement? {
@@ -347,6 +379,7 @@ func focus(_ id: Int) {
     if let w = one(e, "AXWindow"), CFGetTypeID(w) == AXUIElementGetTypeID(), let d = one(w as! AXUIElement, "AXDefaultButton"), CFGetTypeID(d) == AXUIElementGetTypeID() {
         out["default"] = called(d as! AXUIElement).name
     }
+    if out["secure"] as? Bool != true, let s = one(e, "AXValue") as? String { out["value"] = String(s.suffix(400)) }
     reply(id, out)
 }
 func press(_ id: Int, token: String) {
@@ -383,6 +416,7 @@ func handle(_ m: [String: Any]) {
     case "text": reading.async { readText(id) }
     case "name": name(id, token: m["token"] as? String ?? "")
     case "focus": focus(id)
+    case "menu": menu(id, pid: pid_t(m["pid"] as? Int ?? 0), path: m["path"] as? [String] ?? [])
     case "at": at(id, pid: pid_t(m["pid"] as? Int ?? 0), x: m["x"] as? Double ?? 0, y: m["y"] as? Double ?? 0)
     case "press": press(id, token: m["token"] as? String ?? "")
     case "grab":

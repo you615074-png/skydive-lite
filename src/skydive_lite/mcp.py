@@ -22,7 +22,7 @@ from collections.abc import Callable
 from typing import Any, TextIO
 
 from . import __version__
-from .agent import Agent, RunConfig, Trace, observation_text
+from .agent import Agent, RunConfig, Trace, discreet, observation_text
 from .codec import LINE_PROTOCOL_HELP, DecodeError, decode_line
 from .guard import detect_blocker
 from .live import Inbox, Utterance
@@ -142,7 +142,7 @@ class Server:
 
     # ---------------------------------------------------------------- tools
     def _state(self, before: str = "", picture: bool = True, failed: bool = False) -> dict[str, Any]:
-        self.obs = self.desk.observe(1)
+        self.obs = discreet(self.desk.observe(1))
         text = observation_text(dataclass_replace(self.obs, changed=True), self.pixels)
         content: list[dict[str, Any]] = [{"type": "text", "text": (before + "\n\n" if before else "") + text}]
         if picture and self.obs.frame is not None:

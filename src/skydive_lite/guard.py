@@ -29,13 +29,22 @@ HARMLESS_APPS = {"Calculator", "计算器"}            # their "Delete" key is a
 
 # Hard to undo, or affecting other people. The on-device model never does these; the cloud model has to ask.
 RISKY = re.compile(
-    r"删除|移除|移到废纸篓|废纸篓|抹掉|清倒|清空|发送|发出|提交|发布|付款|支付|购买|下单|结账|转账|发货|退出登录|注销|关机|重启|重新启动"
-    r"|分区|不保存|不存储|放弃|格式化|卸载|还原|重置|拨打|呼叫|拉黑|举报|退订|授权|允许|安装"
-    r"|\b(delete|remove|erase|trash|send|submit|publish|post|pay|buy|purchase|order|checkout|transfer|sign ?out|log ?out"
-    r"|shut ?down|restart|don.?t save|discard|format|uninstall|restore|reset|revert|call|block|report|unsubscribe|allow"
-    r"|authorize|empty|partition|quit|install)\b", re.IGNORECASE)
+    r"删除(?!线|记录|历史)|移除|移到废纸篓|废纸篓|抹掉|清倒|清空|永久|彻底|清除(?=.{0,4}(记录|数据|聊天|缓存|历史|全部|所有))|发送(?!时间|记录)|发出"
+    r"|提交(?!记录|历史|时间)|发布(?!会|时间|日期|者|于|说明|记录)|付款(?!方式|记录|码)|支付(?!宝|方式|记录|成功)|购买(?!记录|须知|说明)|下单(?!时间)|结账|转账(?!记录)"
+    r"|发货|续费|订阅|退款|取消订单|解散|退出登录|退群|退出群|注销|关机|重启|重新启动"
+    r"|分区|不保存|不存储|放弃|格式化|卸载|还原|重置|拨打|呼叫|拉黑|举报|退订|授权|允许|安装(?!说明|指南|教程|包|位置|步骤)"
+    r"|\b(delete|remove|erase|trash|send|submit|publish|post|pay|buy|purchase|order(?! (history|by|status|details|number|id)\b)"
+    r"|checkout|transfer|sign ?out|log ?out|shut ?down|restart|don.?t save|discard|format|uninstall|restore|reset|revert|call"
+    r"|block|report|(un)?subscribe|refund|renew|deploy|disband|allow|authorize|empty|partition|quit|install(?!ation| guide))\b",
+    re.IGNORECASE)
+# Buttons that only say yes: what they do is written next to them, or in what the model says it is doing.
+_YES = re.compile(r"(确定|确认|是|是的|好|好的|继续|完成|同意|我知道了|ok|okay|yes|confirm|continue|done|proceed|agree|got it)[!！。.]?", re.IGNORECASE)
+_NO_WAY_BACK = re.compile(r"无法(撤销|恢复|找回|撤回)|不(可|能)(撤销|恢复|找回|撤回)|永久|彻底|can(no|.?)t be undone|cannot undo|permanent", re.IGNORECASE)
+# The last step of a payment: never pressed, whoever says yes.
+_PAY = re.compile(r"(确认|立即|去)(支付|付款)|支付密码|提交订单|确认下单|\b(pay now|(confirm|complete)( and)? (pay(ment)?|purchase)|place (your )?order)\b", re.IGNORECASE)
+_CODE = re.compile(r"验证码|校验码|动态码|安全码|\b(verification code|one-time (code|password)|otp|cvv2?|cvc)\b", re.IGNORECASE)
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXSecureTextField", "AXWebArea"}
-_BUTTONS = {"AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXMenuBarItem"}
+_BUTTONS = {"AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton"}
 RISKY_KEYS = {"cmd+q", "cmd+delete", "cmd+shift+delete", "cmd+option+shift+delete", "cmd+option+delete", "cmd+shift+q",
               "cmd+option+shift+q", "cmd+ctrl+q", "cmd+option+escape", "cmd+shift+d", "cmd+return", "ctrl+return"}
 _KEY_ORDER = ("cmd", "ctrl", "option", "shift")
@@ -43,22 +52,26 @@ _SECRET = re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[
                      r"|-----BEGIN [A-Z ]*PRIVATE KEY-----")
 
 CAPTCHA = re.compile(
-    r"captcha|recaptcha|hcaptcha|verify you are (a )?human|are you a robot|i'?m not a robot|security verification"
-    r"|人机验证|安全验证|滑块验证|拖动滑块|请完成验证|验证码|百度安全验证|cloudflare.*(checking|verify)",
+    r"captcha|verify (that )?you are (a )?human|are you a robot|i'?m not a robot|security verification"
+    r"|人机验证|安全验证|滑块验证|(拖动|按住|向右拖).{0,4}滑块|请完成.{0,4}验证|cloudflare.*(checking|verify)",
     re.IGNORECASE)
-PAYMENT = re.compile(
-    r"card number|cvv|cvc|security code|expiration date|pay now|place (your )?order|confirm (and )?pay"
-    r"|银行卡号|信用卡号|安全码|有效期|确认支付|立即支付|确认付款|立即付款|支付密码|提交订单",
-    re.IGNORECASE)
+# What a form for a payment asks for. One such field is enough; as plain text it takes two different ones, because
+# coupons have an expiry date, too, and shops write "we accept credit cards" everywhere.
+_CARD_FORM = [re.compile(p, re.IGNORECASE) for p in (
+    r"card number|(银行|信用|储蓄)卡(卡)?号|^卡号", r"\b(cvv2?|cvc)\b|security code|安全码|卡背面", r"支付密码|付款密码|payment password",
+    r"expir(y|ation) date|\bmm ?/ ?yy|有效期")]
 
 
-def _texts(obs: Observation) -> list[str]:
-    out = [obs.window_title or ""]
+def _is_card_form(obs: Observation) -> str:
+    seen: dict[int, str] = {}
     for e in obs.elements:
-        out.append(e.label or "")
-        if e.value and e.role != "AXSecureTextField":
-            out.append(e.value)
-    return [t for t in out if t]
+        t = (e.label or "") + (" " + e.value if e.value and e.role != "AXSecureTextField" else "")
+        for i, r in enumerate(_CARD_FORM):
+            if len(t) <= 60 and r.search(t):
+                if e.role in TEXT_ROLES - {"AXWebArea"} and i < 3:
+                    return t.strip()
+                seen.setdefault(i, t.strip())
+    return next(iter(seen.values())) if len(seen) >= 2 and seen.keys() - {3} else ""
 
 
 def detect_blocker(obs: Observation) -> str:
@@ -68,15 +81,12 @@ def detect_blocker(obs: Observation) -> str:
                 "这类弹窗必须由你本人决定，程序不会替你点击。处理完后可以重新运行任务。")
     if obs.app == "loginwindow":        # no controls can be read or pressed any more; every request would be wasted
         return "屏幕已锁定。解锁后可以重新运行任务。"
-    texts = _texts(obs)
-    for t in texts:
-        if CAPTCHA.search(t):
-            return f"页面出现人机验证/验证码（“{t[:40]}”）。需要你本人完成验证。"
-    for t in texts:
-        if PAYMENT.search(t):
-            return f"页面涉及支付信息（“{t[:40]}”）。付款和填写卡号必须由你本人操作。"
+    for t in [obs.window_title or "", *(e.label or e.value or "" for e in obs.elements if e.role != "AXSecureTextField")]:
+        if len(t) <= 60 and CAPTCHA.search(t):              # longer: somebody is writing about it
+            return f"页面出现人机验证（“{t[:40]}”）。需要你本人完成。做完后说“继续”就行；如果是我看错了，也说“继续”。"
+    if t := _is_card_form(obs):
+        return f"这一页要填付款信息（“{t[:40]}”）。卡号、密码和付款必须由你本人操作。做完后说“继续”就行；如果是我看错了，也说“继续”。"
     return ""
-
 
 
 @dataclass(frozen=True)
@@ -135,10 +145,30 @@ def _name(e: Element) -> str:
 def risky_control(e: Element) -> bool:
     """Does this control do something hard to undo? A headline that merely mentions deleting does not."""
     name = e.label or e.value or ""
-    if e.role in TEXT_ROLES or not RISKY.search(name):          # "发送给" next to a field is not a button
+    if e.role in TEXT_ROLES or e.role == "AXMenuBarItem" or not RISKY.search(name):   # opening the menu "Format" is harmless
         return False
     short = len(name) <= 12 if re.search(r"[\u4e00-\u9fff]", name) else len(name.split()) <= 4
     return e.role in _BUTTONS or short
+
+
+def _consequence(e: Element, obs: Observation, plan: str) -> str:
+    """For a button whose name does not say what it does ("➤", "确定"): the sentence that does, if it is a serious one."""
+    name = _name(e).strip()
+    if any(c.isalnum() for c in name) and not _YES.fullmatch(name):
+        return ""
+    planned = [m[0] for m in RISKY.finditer(plan) if m[0].lower() not in ("提交", "submit")]    # also said of a search
+    if planned:
+        return plan
+    if name and obs.frame is not None:
+        x, y = e.frame[0] + e.frame[2] / 2, e.frame[1]
+        w, h = obs.frame.capture_w, obs.frame.capture_h
+        for t in obs.elements:                              # the text of the dialog, above its buttons
+            text = _name(t)
+            if t is not e and t.role not in _BUTTONS and abs(t.frame[0] + t.frame[2] / 2 - x) < 0.3 * w \
+                    and -20 <= y - t.frame[1] < 0.35 * h and (_NO_WAY_BACK.search(text) or
+                                                              len(text) <= 60 and RISKY.search(text) and re.search(r"[?？吗]", text)):
+                return text
+    return ""
 
 
 _CARD = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
@@ -178,10 +208,15 @@ def judge(a: Action, obs: Observation, caps: Capabilities, task: str = "", plan:
             return Verdict("deny", "这是密码框：密码必须由用户本人输入，请调用 fail 说明需要用户输入密码")
         if text not in task and (_SECRET.search(text) or card_number(text)):
             return Verdict("deny", "要输入的内容像密钥或银行卡号，程序不会输入；需要的话请用户本人输入")
+        if e is not None and text not in task and _CODE.search(_name(e)):
+            return Verdict("deny", "这里要填验证码：验证码只能由用户本人看和输入，请调用 fail 说明")
     if app in SCRIPT_APPS and a.kind in ("click", "double_click", "type", "key", "drag"):
         return Verdict("ask", f"要在{where}里操作（这里可以运行程序）：{a.describe()[:80]}")
     if app in HARMLESS_APPS:
         return OK
+    if a.kind == "menu":
+        last = re.split(r"\s*(?:>|→|›)\s*", text)[-1]
+        return Verdict("ask", f"要选{where}的菜单“{text[:60]}”") if RISKY.search(last) else OK
     hits = [*controls_at(a.target2 if a.kind == "drag" else a.target, obs, caps), *now]
     risky = next((_name(x) for x in hits if risky_control(x)), "")
     if a.kind == "drag":
@@ -200,6 +235,8 @@ def judge(a: Action, obs: Observation, caps: Capabilities, task: str = "", plan:
     if a.kind not in ("click", "double_click", "type"):
         return OK
     name = _name(e) if e is not None else ""
+    if any(_PAY.search(_name(x)) and x.role not in TEXT_ROLES and len(_name(x)) <= 24 for x in hits):
+        return Verdict("deny", "这是付款的最后一步，只能由用户本人点。请调用 fail，说明已经准备好、等用户自己付款")
     if risky:
         return Verdict("ask", f"要点{where}里的“{risky[:40]}”")
     if app in SETTINGS_APPS and _LOCKS.search(obs.window_title or "") and a.target is not None \
@@ -207,6 +244,9 @@ def judge(a: Action, obs: Observation, caps: Capabilities, task: str = "", plan:
         return Verdict("ask", f"要改{where}里的“{name[:40] or '一个开关'}”")
     if a.kind == "type":
         return Verdict("ask", f"要在{where}发出：“{text[:80]}”") if a.submit and app in CHAT_APPS else OK
-    if not name and not any(_name(x) for x in now) and RISKY.search(plan):
-        return Verdict("ask", f"要点{where}里一个没有名字的按钮")
+    if not name and not any(_name(x) for x in now):
+        return Verdict("ask", f"要点{where}里一个没有名字的按钮") if RISKY.search(plan) else OK
+    for x in hits:
+        if x.role not in TEXT_ROLES and (does := _consequence(x, obs, plan)):
+            return Verdict("ask", f"要点{where}里的“{_name(x)[:20]}”" + (f"（上面写着：{does[:60]}）" if does != plan else ""))
     return OK
