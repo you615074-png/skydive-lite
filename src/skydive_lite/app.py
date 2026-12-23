@@ -173,7 +173,7 @@ def get_permissions(panel: Any, wait: float = 1.0) -> bool:
         if not asked:
             panel.send("ask", text=f"先给它{'和'.join(f'“{n}”' for n in need)}权限，它才能看到窗口、替你点。",
                        plan="在打开的设置页里，把 Skydive Lite（或你用来启动它的应用）打开。开好后这里会自动继续。", yesno=True,
-                       yes="打开设置", no="退出")
+                       yes="打开设置", no="退出", alone=True)
             asked = True
         try:
             m = panel.events.get(timeout=wait)

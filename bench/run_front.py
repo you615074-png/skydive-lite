@@ -255,9 +255,75 @@ def app(s: Stage) -> None:
         print("--- 程序输出\n" + log.read()[-3500:])
 
 
+def mcp(s: Stage) -> None:
+    """What Claude Code or Codex would do: connect, look, act, meet the question to the user, hand over a whole task."""
+    s.open("mail", "邮箱", 900, 640)
+    log = open(f"{s.tmp}/mcp.log", "w+")
+    p = subprocess.Popen([sys.executable, "-m", "skydive_lite.cli", "mcp", "--provider", "deepseek", "--model", "deepseek-flash"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+                         env={**os.environ, "PYTHONPATH": os.path.join(HERE, "..", "src")})
+    s.hands._ours[p.pid] = True
+    n = 0
+
+    def post(method: str, **params: Any) -> None:
+        nonlocal n
+        n += 1
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n")
+        p.stdin.flush()
+
+    def ask(method: str, **params: Any) -> dict[str, Any]:
+        post(method, **params)
+        return json.loads(p.stdout.readline())["result"]
+
+    def number(r: dict[str, Any], name: str) -> int:
+        return int(re.search(rf'#(\d+) \w+ "{name}', r["content"][0]["text"])[1])
+
+    def answer(name: str, seconds: float) -> bool:
+        """Press a button of the question on the screen."""
+        end = time.time() + seconds
+        while time.time() < end:
+            kids = subprocess.run(["pgrep", "-P", str(p.pid), "-f", "panel-"], capture_output=True, text=True).stdout.split()
+            w = next((w for w in native.windows_front_to_back() if str(w["pid"]) in kids and w["layer"] == 25), None)
+            if w is not None:
+                e = next((e for e in s.desk.observe(0, only=w).elements if name in (e.label or "")), None)
+                if e is not None:
+                    s.shot("mcp-" + name)
+                    s.check()
+                    native.click(*s.desk._pt(*e.center))
+                    return True
+            time.sleep(0.3)
+        return False
+    try:
+        r = ask("initialize", protocolVersion="2025-06-18", capabilities={}, clientInfo={"name": "bench", "version": "0"})
+        s.row(r["serverInfo"]["name"] == "skydive-lite" and len(ask("tools/list")["tools"]) == 3, "连接，列出三个工具")
+        r = ask("tools/call", name="look", arguments={})
+        s.row(any(c["type"] == "image" for c in r["content"]) and "李娜" in r["content"][0]["text"], "看：控件和截图")
+        r = ask("tools/call", name="act", arguments={"commands": f"click #{number(r, '李娜')}"})
+        s.row(s.state()["open"] == 2, "点一下")
+        r = ask("tools/call", name="act", arguments={"commands": f"click #{number(r, '快捷回复')}"})
+        r = ask("tools/call", name="act", arguments={"commands": f"click #{number(r, '我会准时到')}"})
+        for button, sent in (("先不要", 0), ("可以", 1)):
+            post("tools/call", name="act", arguments={"commands": f"click #{number(r, '发送')}"})
+            asked = answer(button, 15)
+            r = json.loads(p.stdout.readline())["result"]
+            s.row(asked and len(s.state()["sent"]) == sent and r["isError"] == (not sent), f"发送：用户点“{button}”")
+        s.check()
+        t = time.time()
+        r = ask("tools/call", name="do_task", arguments={"task": "打开王老师的邮件，告诉我实验报告什么时候交"})
+        s.row(not r["isError"] and "周日" in r["content"][0]["text"], f"交办一整件事 {time.time() - t:.1f} s")
+        p.stdin.close()
+        s.row(p.wait(10) == 0, "断开后退干净")
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            p.wait(8)
+        log.seek(0)
+        print("--- 程序输出\n" + log.read()[-1500:])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("parts", nargs="*", default=["typing", "canvas", "app"])
+    ap.add_argument("parts", nargs="*", default=["typing", "canvas", "app", "mcp"])
     ap.add_argument("--idle", type=float, default=180)
     ap.add_argument("--shots")
     a = ap.parse_args()
@@ -270,7 +336,7 @@ def main() -> None:
             print(f"== {todo[0]}  {time.strftime('%H:%M:%S')}", flush=True)
             s = Stage(tmp, a.shots)
             try:
-                {"typing": typing, "canvas": canvas, "app": app}[todo[0]](s)
+                {"typing": typing, "canvas": canvas, "app": app, "mcp": mcp}[todo[0]](s)
                 rows += s.rows
                 todo.pop(0)
             except UserBack:

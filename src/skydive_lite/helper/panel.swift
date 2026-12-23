@@ -34,6 +34,7 @@ final class Model: ObservableObject {
     @Published var question = ""
     @Published var plan = ""
     @Published var canAgree = true          // yes/no question (else: a free answer)
+    @Published var alone = false            // only the question: nobody is there yet to read a line of text
     @Published var yes = "可以"
     @Published var no = "先不要"
     @Published var result = ""
@@ -131,7 +132,7 @@ struct CapsuleView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if open { story.padding(.horizontal, 20).padding(.top, 16).transition(.opacity.combined(with: .move(edge: .bottom))) }
-            HStack(spacing: 10) {
+            if m.alone { Color.clear.frame(height: 18) } else { HStack(spacing: 10) {
                 Companion()
                 TextField("", text: $m.typed, prompt: Text(prompt).foregroundStyle(ink.opacity(0.5))).textFieldStyle(.plain).font(.system(size: 16)).foregroundStyle(ink)
                     .focused($typing).onSubmit(submit).accessibilityLabel("指令")
@@ -139,7 +140,7 @@ struct CapsuleView: View {
                 else if !m.typed.isEmpty { Icon(name: "arrow.up", help: "开始（回车）", on: true, run: submit) }
                 if m.canVoice { Icon(name: m.voice ? "mic.fill" : "mic", help: m.voice ? "别听了" : "听我说话", on: m.voice) { m.voice.toggle(); send(["voice": m.voice]) } }
                 Icon(name: "xmark", help: "收起（Esc）") { capsule.hide() }
-            }.padding(.leading, 16).padding(.trailing, 10).frame(height: 56)
+            }.padding(.leading, 16).padding(.trailing, 10).frame(height: 56) }
         }
         .frame(width: 560)
         .modifier(Glass())
@@ -441,6 +442,7 @@ func handle(_ m: [String: Any]) {
     case "point": stage.orderFrontRegardless(); stage.point(CGPoint(x: num("x"), y: num("y")), text)
     case "ask":
         model.question = text; model.plan = m["plan"] as? String ?? ""; model.canAgree = m["yesno"] as? Bool ?? true
+        model.alone = m["alone"] as? Bool ?? false
         model.yes = m["yes"] as? String ?? "可以"; model.no = m["no"] as? String ?? "先不要"
         model.mood = text.isEmpty ? .working : .asking
         if !text.isEmpty { capsule.show(typing: !model.canAgree) }
