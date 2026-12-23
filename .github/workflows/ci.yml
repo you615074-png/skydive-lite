@@ -5,14 +5,22 @@ on:
 permissions: {contents: read}
 concurrency: {group: "${{ github.ref }}", cancel-in-progress: true}
 jobs:
-  test:
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:                      # one job: Mac runners are scarce, several jobs may wait for a quarter of an hour
+  test:                         # rules, planning, parsing: everything that needs no real screen
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
       - uses: actions/checkout@v5
-      - run: brew install uv
+      - run: pipx install uv
       - run: uvx ruff check src bench tests
       - run: uv run --python 3.11 --with pytest python -m pytest -q
       - run: uv run --isolated --python 3.13 --with pytest python -m pytest -q
+  mac:                          # GitHub is often out of Mac runners: waiting in vain is not a failure of ours
+    runs-on: macos-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - run: brew install uv
+      - run: uv run --python 3.11 --with pytest python -m pytest -q
       - name: compile the Swift helpers
         run: for f in src/skydive_lite/helper/*.swift; do swiftc -swift-version 5 "$f" -o /tmp/helper; done
