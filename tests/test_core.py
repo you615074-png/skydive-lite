@@ -2400,6 +2400,18 @@ def test_money_is_only_spent_by_the_user():
     assert _level(CLICK1, page("了解权益", price)) == "ok"
 
 
+@pytest.mark.parametrize("button,text,level", [
+    ("OK", "Converting will replace the saved file, and you will lose all text styles.", "ask"),
+    ("Replace", "“notes.txt” already exists. Do you want to replace it?", "ask"),
+    ("替换", "“发票.pdf”已存在，替换会覆盖原来的文件", "ask"), ("确定", "未保存的内容会丢失", "ask"),
+    ("OK", "The file was saved.", "ok"), ("替换", "查找 苹果 替换为 梨", "ok"), ("Replace", "Find and replace in this document", "ok"),
+])
+def test_overwriting_is_asked_about(button, text, level):
+    o = _scene(label=button)
+    o.elements.append(Element(2, "AXStaticText", text, None, (60, 40, 300, 20)))
+    assert _level(CLICK1, o) == level
+
+
 def test_a_crowd_of_little_things_gets_a_closer_look():
     from skydive_lite.coords import crowded
     # left half: boxes of 4 grey pixels with gaps of 3 (a seating plan); right half: one large button on white

@@ -38,8 +38,10 @@ RISKY = re.compile(
     r"|block|report|(un)?subscribe|refund|renew|upgrade|donate|top ?up|start (your |my )?(free )?trial|deploy|disband|allow|authorize|empty|partition|quit|install(?!ation| guide))\b",
     re.IGNORECASE)
 # Buttons that only say yes: what they do is written next to them, or in what the model says it is doing.
-_YES = re.compile(r"(确定|确认|是|是的|好|好的|继续|完成|同意|我知道了|ok|okay|yes|confirm|continue|done|proceed|agree|got it)[!！。.]?", re.IGNORECASE)
-_NO_WAY_BACK = re.compile(r"无法(撤销|恢复|找回|撤回)|不(可|能)(撤销|恢复|找回|撤回)|永久|彻底|can(no|.?)t be undone|cannot undo|permanent", re.IGNORECASE)
+_YES = re.compile(r"(确定|确认|是|是的|好|好的|继续|完成|同意|我知道了|替换|覆盖|转换|replace|overwrite|convert|ok|okay|yes|confirm|continue|done|proceed|agree|got it)[!！。.]?", re.IGNORECASE)
+_NO_WAY_BACK = re.compile(r"无法(撤销|恢复|找回|撤回)|不(可|能)(撤销|恢复|找回|撤回)|永久|彻底|can(no|.?)t be undone|cannot undo|permanent"
+                          r"|(覆盖|替换)(掉|原|已|现有|旧|同名|它)|(将|会|可能)(被)?(覆盖|替换|丢失)|overwrit|replac(e|es|ing) (it|the|an?|your|this) ?(existing|saved|current|old|original|file)?"
+                          r"|\b(you.?ll|will|may|might) (lose|be lost)\b|\blose (all|any|the|your)\b", re.IGNORECASE)
 # The last step of a payment: never pressed, whoever says yes.
 _PAY = re.compile(r"(确认|立即|去)(支付|付款)|支付密码|提交订单|确认下单|\b(pay now|(confirm|complete)( and)? (pay(ment)?|purchase)|place (your )?order)\b", re.IGNORECASE)
 # Fields whose text goes to other people as soon as Return is pressed.
