@@ -50,6 +50,7 @@ QUIET_AFTER_ACTION = 0.3        # seconds the picture must be still after an act
 # rows and plain images are not here on purpose, they need a real click (focus, selection).
 PRESS_ROLES = {"AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink",
                "AXDisclosureTriangle", "AXTab"}
+PICTURE_TEXT = "AXPictureText"  # text recognised in the picture where the app does not describe its controls
 CHANGED_MIN_PIXELS = 2   # thumbnail pixels that must differ before we call the screen "changed"
 
 
@@ -175,6 +176,45 @@ def select_elements(raw: list[dict[str, Any]], scale: float, screen_w: int, scre
                            frame=(x, y, w, h), token=e.get("element_token"), pid=pid,
                            enabled=e.get("enabled") is not False))
         if len(out) >= limit:
+            break
+    return out
+
+
+def unread_share(obs_elements: list[Element], thumb: bytes, geom: tuple[int, int, int, int]) -> tuple[int, float]:
+    """How much of what is drawn in the window do the controls not account for? (blocks with something in them that no
+    named control covers, their share of all such blocks)"""
+    ox, oy, cw, ch = geom
+    named = [e.frame for e in obs_elements if (e.label or e.value) and e.frame[2] * e.frame[3] < 0.3 * cw * ch]
+    busy = bare = 0
+    for by in range(20):
+        for bx in range(32):
+            px = [thumb[(by * 5 + j) * 160 + bx * 5 + i] for j in range(5) for i in range(5)]
+            if max(px) - min(px) < 40:
+                continue
+            busy += 1
+            x, y = ox + (bx + 0.5) / 32 * cw, oy + (by + 0.5) / 20 * ch
+            pad = cw / 64
+            bare += not any(f[0] - pad <= x <= f[0] + f[2] + pad and f[1] - pad <= y <= f[1] + f[3] + pad for f in named)
+    return bare, bare / busy if busy else 0.0
+
+
+def add_picture_text(elements: list[Element], lines: list[dict[str, Any]], frame: Frame, pid: int | None,
+                     limit: int = 60) -> list[Element]:
+    """Number recognised text that no control stands for, so it can be pointed at like a control."""
+    out = list(elements)
+    named = [e for e in elements if e.label or e.value]
+    for ln in lines:
+        x, y, w, h = ln["box"]
+        x, y, text = x + frame.offset_x, y + frame.offset_y, ln["text"].strip()
+        cx, cy, key = x + w / 2, y + h / 2, "".join(text.lower().split())
+        if len(re.sub(r"\W", "", key)) < 2 and not re.fullmatch(r"[A-Za-z0-9+\-×÷=]", key):
+            continue                                     # icons are easily taken for a single character
+        if any(e.frame[0] <= cx <= e.frame[0] + e.frame[2] and e.frame[1] <= cy <= e.frame[1] + e.frame[3]
+                          and (key in (s := "".join(f"{e.label}{e.value or ''}".lower().split())) or s in key)
+                          for e in named):
+            continue
+        out.append(Element(idx=len(out) + 1, role=PICTURE_TEXT, label=text[:60], value=None, frame=(x, y, w, h), pid=pid))
+        if len(out) - len(elements) >= limit:
             break
     return out
 
@@ -546,6 +586,11 @@ class Desktop:
         if raw:
             sw, sh = self.screen_px
             obs.elements = select_elements(raw, self.pt_to_px, sw, sh, win.get("pid") or pid)  # type: ignore[union-attr]
+        if self.with_elements and frame.live and self.eyes is not None:
+            bare, share = unread_share(obs.elements, frame.thumb, geom)
+            if bare >= 8 and share >= 0.35:                 # games, canvases, pictures: read the text ourselves
+                with contextlib.suppress(HelperError):
+                    obs.elements = add_picture_text(obs.elements, self.eyes.text(), frame, obs.pid)
         return obs
 
     def _elements_for(self, win: dict[str, Any], pid: int) -> list[dict[str, Any]]:

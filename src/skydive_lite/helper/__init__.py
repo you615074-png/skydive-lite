@@ -210,6 +210,13 @@ class Eyes:
             raise HelperError(r.get("error", "list failed"))
         return r
 
+    def text(self) -> list[dict[str, Any]]:
+        """Text recognised in the latest frame: [{text, box: [x, y, w, h] in frame pixels}]."""
+        r = self.call("text", timeout=4.0)
+        if not r.get("ok"):
+            raise HelperError(str(r.get("error")))
+        return r["lines"]
+
     def press(self, token: str) -> str:
         """done | unsure (delivered, no answer) | gone (control disappeared) | unsupported (nothing happened)."""
         return self.call("press", token=token)["result"]

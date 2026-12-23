@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>小游戏</title><body style="margin:0;background:#1e293b"><canvas id=c width=1800 height=1160 style="width:900px;height:580px"></canvas>
+<script>
+const S={page:'menu',clicks:[]},g=c.getContext('2d');g.scale(2,2);
+const P={menu:[['开始游戏',350,150,200,56],['设置',350,230,200,56],['排行榜',350,310,200,56],['Exit',350,390,200,56]],settings:[['音乐：开',350,150,200,56],['音效：开',350,230,200,56],['简体中文',350,310,200,56],['返回',350,390,200,56]],
+play:[['攻击',120,440,140,56],['防御',290,440,140,56],['喝药水 ×3',460,440,160,56],['逃跑',650,440,140,56]],rank:[['返回',350,480,200,56]]};
+S.boxes=P;
+function R(){g.fillStyle='#1e293b';g.fillRect(0,0,900,580);g.textAlign='center';g.textBaseline='middle';g.fillStyle='#fff';g.font='34px sans-serif';g.fillText({menu:'勇者之路',settings:'设置',play:'史莱姆出现了！  HP 30/30',rank:'排行榜  1. 小王 980  2. 阿明 875'}[S.page],450,80);
+ for(const[t,x,y,w,h]of P[S.page]){g.fillStyle='#2563eb';g.beginPath();g.roundRect(x,y,w,h,12);g.fill();g.fillStyle='#fff';g.font='20px sans-serif';g.fillText(t,x+w/2,y+h/2)}}
+c.onclick=e=>{for(const[t,x,y,w,h]of P[S.page])if(e.offsetX>=x&&e.offsetX<=x+w&&e.offsetY>=y&&e.offsetY<=y+h){S.clicks.push(t);S.page={开始游戏:'play',设置:'settings',排行榜:'rank',返回:'menu',逃跑:'menu'}[t]||S.page;R();break}};R();
+</script>

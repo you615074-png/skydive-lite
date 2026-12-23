@@ -1658,3 +1658,37 @@ def test_point_and_ask_in_both_encodings():
     assert decode_tool_call("point", {"element": 3, "text": "这"}).kind == "point"
     with pytest.raises(DecodeError):
         decode_tool_call("ask_user", {})
+
+
+# ------------------------------------------------------------------ text read from the picture
+def test_picture_text_gets_numbers_only_where_no_control_stands_for_it():
+    from skydive_lite.desktop import PICTURE_TEXT, add_picture_text, format_elements
+    save = Element(1, "AXButton", "保存 文稿", None, (100, 100, 200, 40))
+    f = dataclasses.replace(frame(900, 580, 900, 580), offset_x=50, offset_y=50)
+    lines = [{"text": "保存文稿", "box": [60, 55, 80, 20]},            # the button's own text
+             {"text": "开始游戏", "box": [350, 150, 100, 20]}, {"text": "口", "box": [5, 5, 9, 9]},
+             {"text": "7", "box": [400, 300, 9, 9]}, {"text": "▶", "box": [5, 50, 9, 9]}]
+    out = add_picture_text([save], lines, f, pid=7)
+    assert [e.label for e in out] == ["保存 文稿", "开始游戏", "7"]
+    e = out[1]
+    assert (e.idx, e.role, e.pid) == (2, PICTURE_TEXT, 7) and e.center == (450, 210)
+    assert '#2 PictureText "开始游戏"' in format_elements(out)
+
+
+def test_unread_share_is_high_only_without_controls():
+    from skydive_lite.desktop import unread_share
+    thumb = bytes(255 if (x // 3 + y // 3) % 2 and y < 50 else 0 for y in range(100) for x in range(160))   # busy top half
+    geom = (0, 0, 1600, 1000)
+    assert unread_share([], thumb, geom)[1] == 1.0
+    window = Element(1, "AXGroup", "整个窗口", None, (0, 0, 1600, 1000))         # a container explains nothing
+    assert unread_share([window], thumb, geom)[1] == 1.0
+    rows = [Element(i, "AXButton", f"第 {i} 行", None, (0, i * 100, 1600, 100)) for i in range(5)]
+    assert unread_share(rows, thumb, geom)[1] < 0.1
+    assert unread_share([], bytes(16000), geom) == (0, 0.0)                       # empty window
+
+
+def test_picture_text_is_clicked_with_the_mouse_and_graded_like_a_button():
+    from skydive_lite.desktop import PRESS_ROLES
+    from skydive_lite.guard import judge
+    assert "AXPictureText" not in PRESS_ROLES
+    assert judge(CLICK1, _scene(role="AXPictureText", label="删除存档"), Capabilities()).level == "ask"

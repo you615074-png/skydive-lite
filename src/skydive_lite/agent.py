@@ -89,14 +89,16 @@ def system_prompt(caps: Capabilities, use_tools: bool, w: int, h: int, max_actio
 
 
 def observation_text(obs: Observation, caps: Capabilities) -> str:
-    from .desktop import format_elements
+    from .desktop import PICTURE_TEXT, format_elements
     f = obs.frame
     parts = [f"[第 {obs.step} 步观察] 前台应用：{obs.app or '未知'}" + (f"（窗口：{obs.window_title}）" if obs.window_title else "")]
     if f:
         what = f"前台窗口「{obs.window_title or obs.app}」的截图" if f.region == "window" else "整个屏幕的截图"
         parts.append(f"{what}。{coord_sentence(f.model_w, f.model_h)}" + ("" if obs.changed else "画面与上一步相同，未重复发送截图。"))
     if obs.elements:
-        parts.append("前台窗口可操作元素：\n" + format_elements(obs.elements))
+        parts.append("前台窗口可操作元素：\n" + format_elements(obs.elements)
+                     + ("\n（PictureText 是从画面里认出来的文字，可以当按钮点，但个别字可能认错。）"
+                        if any(e.role == PICTURE_TEXT for e in obs.elements) else ""))
     else:
         parts.append("（前台窗口没有读到可操作元素，请根据截图用坐标操作。）")
     if obs.note:

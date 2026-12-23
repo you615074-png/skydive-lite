@@ -14,6 +14,7 @@ import ApplicationServices
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
+import Vision
 
 // Window number of an AX window. Undocumented but long stable (used by every macOS window manager); if it ever
 // disappears the linker fails, helper.py reports it and the caller falls back to cua-driver.
@@ -165,6 +166,43 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendabl
     }
 }
 
+// ------------------------------------------------------------------ text in the picture
+func textRequest() -> VNRecognizeTextRequest {
+    let r = VNRecognizeTextRequest()
+    r.recognitionLevel = .accurate
+    r.recognitionLanguages = ["zh-Hans", "en-US"]
+    r.usesLanguageCorrection = false
+    return r
+}
+/// macOS prepares the recogniser when a program first uses it: 40 s once, 0.3 s from then on. Done in the background at
+/// start; until then there is no picture text.
+let reading = DispatchQueue(label: "text", qos: .userInitiated)
+nonisolated(unsafe) var canRead = false
+func prepareText() {
+    DispatchQueue.global(qos: .utility).async {
+        guard let c = CGContext(data: nil, width: 320, height: 80, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        c.setFillColor(.white); c.fill(CGRect(x: 0, y: 0, width: 320, height: 80))
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+        ("确定 OK" as NSString).draw(at: CGPoint(x: 20, y: 20), withAttributes: [.font: NSFont.systemFont(ofSize: 32)])
+        if let i = c.makeImage(), (try? VNImageRequestHandler(cgImage: i).perform([textRequest()])) != nil { canRead = true }
+    }
+}
+/// Text of the latest frame with its boxes in stream pixels (on this Mac, Vision framework).
+func readText(_ id: Int) {
+    guard canRead else { return reply(id, ["ok": false, "error": "not ready"]) }
+    guard let s = eyes.lock.withLock({ eyes.last }) else { return reply(id, ["ok": false, "error": "no frame yet"]) }
+    let t0 = Date(), w = Double(CVPixelBufferGetWidth(s.buf)), h = Double(CVPixelBufferGetHeight(s.buf))
+    let r = textRequest()
+    do { try VNImageRequestHandler(cvPixelBuffer: s.buf).perform([r]) } catch { return reply(id, ["ok": false, "error": error.localizedDescription]) }
+    let out: [[String: Any]] = (r.results ?? []).compactMap { o in
+        guard let c = o.topCandidates(1).first, c.confidence >= 0.3 else { return nil }
+        let b = o.boundingBox
+        return ["text": c.string, "box": [b.minX * w, (1 - b.maxY) * h, b.width * w, b.height * h]]
+    }
+    reply(id, ["ok": true, "lines": out, "ms": Date().timeIntervalSince(t0) * 1000])
+}
+
 // ------------------------------------------------------------------ accessibility
 var lists: [(gen: Int, els: [AXUIElement])] = []      // the last few element lists; tokens are "e<gen>:<index>"
 var listGen = 0
@@ -297,6 +335,7 @@ func handle(_ m: [String: Any]) {
     case "list":
         list(id, pid: pid_t(m["pid"] as? Int ?? 0), window: CGWindowID(m["window"] as? Int ?? 0),
              clip: rect(m["clip"]) ?? CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5), limit: m["limit"] as? Int ?? 1500, budget: m["budget"] as? Double ?? 1.0)
+    case "text": reading.async { readText(id) }
     case "press": press(id, token: m["token"] as? String ?? "")
     case "grab":
         let o = m["out"] as? [Int]
@@ -320,6 +359,7 @@ func handle(_ m: [String: Any]) {
 NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { _ in
     emit("J", Data("{\"event\":\"front\"}".utf8))
 }
+prepareText()
 reply(0, ["hello": 1, "ax": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess()])   // checks only, never prompts
 let reader = Thread {
     while let l = readLine() {
