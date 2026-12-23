@@ -115,6 +115,10 @@ def verify(path: str, sha: str) -> bool:
 def download(base: str = REPO, log: Callable[[str], None] = print) -> None:
     """Fetch missing weight files with curl (resumable) and check their SHA-256."""
     os.makedirs(MODEL_DIR, exist_ok=True)
+    for name in set(FILES) - set(missing_files()):              # the right size is not enough
+        if not verify(p := os.path.join(MODEL_DIR, name), FILES[name][1]):
+            log(f"{name} 内容不对，重新下载")
+            os.remove(p)
     for name in missing_files():
         size, sha = FILES[name]
         part = os.path.join(MODEL_DIR, name + ".part")

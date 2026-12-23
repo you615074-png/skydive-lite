@@ -164,6 +164,16 @@ def screen_allowed() -> bool:
         return False
 
 
+def secure_input() -> bool:
+    """macOS protects the keyboard: normally because the cursor is in a password field."""
+    try:
+        f = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/Carbon.framework/Carbon").IsSecureEventInputEnabled
+        f.restype = ctypes.c_bool
+        return bool(f())
+    except Exception:
+        return False
+
+
 def request_access() -> None:
     """Puts the app on the lists in System Settings and shows the system's own dialogs. Only the user can say yes."""
     for name in ("CGRequestPostEventAccess", "CGRequestScreenCaptureAccess"):

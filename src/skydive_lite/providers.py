@@ -5,6 +5,7 @@ Any service exposing POST {base_url}/chat/completions with image_url content par
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -67,6 +68,15 @@ def lookup_key(env_name: str) -> str:
             if m and m.group(1).strip():
                 return m.group(1).strip().strip('"').strip("'")
     return ""
+
+
+def nearby(host: str) -> bool:
+    """This Mac or a machine in the same private network, where plain http is usual."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or host.endswith((".localhost", ".local", ".lan")) or "." not in host
+    return ip.is_loopback or ip.is_private or ip.is_link_local
 
 
 def redact(s: str, secret: str) -> str:
@@ -209,6 +219,8 @@ class OpenAICompat:
     # ------------------------------------------------------------ transport (keep-alive)
     def _new_conn(self) -> http.client.HTTPConnection:
         u = urllib.parse.urlsplit(self.base_url)
+        if u.scheme != "https" and not nearby(u.hostname or ""):
+            raise ProviderError(f"{u.hostname} 没有用 https：截图和 API Key 会在网上明文传输，不会发送。请换成 https 地址")
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         return cls(u.hostname or "", u.port, timeout=self.timeout)
 

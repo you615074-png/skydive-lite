@@ -133,6 +133,13 @@ def typing(s: Stage) -> None:
     s.desk.act(Action("key", text="escape"), obs, CAPS)
     st = s.state()
     s.row(st["enter"] == 1 and st["esc"] == 1, "回车和 Esc")
+    # a password field, reached the long way round: click it first, then type without naming a target
+    obs = s.desk.observe(0)
+    box = next(e for e in obs.elements if e.role == "AXSecureTextField")
+    s.desk.act(Action("click", target=Target(element=box.idx)), obs, CAPS)
+    time.sleep(0.3)
+    r = s.desk.act(Action("type", text="hunter2"), obs, CAPS)
+    s.row(not r["ok"] and s.state()["p"] == "", "密码框不输入", r.get("error", "")[:30])
 
 
 def canvas(s: Stage) -> None:

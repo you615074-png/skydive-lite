@@ -1,5 +1,6 @@
 <!doctype html><meta charset=utf-8><title>打字测试</title>
 <body style="font:15px -apple-system;padding:20px"><input id=a aria-label="单行" style="width:500px;font:15px -apple-system" autofocus><br><br>
-<textarea id=b aria-label="多行" style="width:500px;height:120px;font:15px -apple-system"></textarea>
-<script>const S={a:'',b:'',enter:0,esc:0};a.oninput=()=>S.a=a.value;b.oninput=()=>S.b=b.value;
+<textarea id=b aria-label="多行" style="width:500px;height:120px;font:15px -apple-system"></textarea><br><br>
+<input id=p type=password aria-label="密码" style="width:300px">
+<script>const S={a:'',b:'',p:'',enter:0,esc:0};a.oninput=()=>S.a=a.value;p.oninput=()=>S.p=p.value;b.oninput=()=>S.b=b.value;
 addEventListener('keydown',e=>{if(e.key=='Enter'&&e.target==a)S.enter++;if(e.key=='Escape')S.esc++});a.focus()</script>

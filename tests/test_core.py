@@ -966,6 +966,7 @@ def test_protected_app_is_never_observed_or_clicked(monkeypatch):
     monkeypatch.setattr(dk, "front_app", lambda: (10, "Claude"))
     d = dk.Desktop.__new__(dk.Desktop)
     d.protect, d.dry_run, d._pt = dk.PROTECTED_APPS, False, (lambda x, y: (x, y))
+    d.view, d._front_pid = "window", 10
     w = d.front_window(10)
     assert w["app_name"] == "Calculator" and w["_not_front"]
     caps = Capabilities(vision=True, tools=True, coord_mode="pixel")
@@ -997,6 +998,10 @@ for line in sys.stdin:
         msg(b"I", struct.pack("<IIIQI", m["id"], gen, seq, now(), 0) + bytes(16000) + b"JPEG")
     elif op == "press":
         js(id=m["id"], result={"e1:0": "done", "e1:1": "unsupported", "e1:2": "gone"}[m["token"]])
+    elif op == "name":
+        js(id=m["id"], name={"e1:9": "立即付款"}.get(m["token"], ""))
+    elif op == "focus":
+        js(id=m["id"], secure=False)
     elif op == "tick":                      # test hook: a frame with the given amount of change
         seq += 1; msg(b"T", struct.pack("<IIQI", gen, seq, now(), m["delta"]) + bytes(16000)); js(id=m["id"])
     elif op == "die":
@@ -1750,7 +1755,7 @@ def test_a_key_is_stored_only_after_it_worked_and_only_for_the_user(tmp_path, mo
     assert (tmp_path / ".env").read_text() == "OTHER=1\nZHIPUAI_API_KEY=good-key\n"
     assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600
     assert m.load_choice() == {"provider": "glm", "model": "glm-v"}
-    monkeypatch.delenv("ZHIPUAI_API_KEY")
+    assert "ZHIPUAI_API_KEY" not in os.environ          # programs started later do not inherit it
 
 
 def test_a_model_without_eyes_is_refused(tmp_path, monkeypatch):
@@ -1854,11 +1859,18 @@ def test_mcp_asks_the_person_not_the_calling_agent(tmp_path, monkeypatch):
 def test_mcp_stop_ends_the_batch_and_cancelled_calls_do_not_start(tmp_path, monkeypatch):
     from skydive_lite.live import Utterance
     s, call = _mcp(tmp_path, monkeypatch)
-    call(_use(1, "look"))
-    s.inbox.put(Utterance("停", "esc"))
-    r, = call({"method": "notifications/cancelled", "params": {"requestId": 8}}, _use(8, "act", commands="key up"),
-              _use(9, "act", commands="click #1\nclick #1"))
-    assert r["id"] == 9 and "喊停" in r["result"]["content"][0]["text"] and s.desk.acted == []
+    act = s.desk.act
+
+    def esc_after_the_first(a, obs, caps):
+        r = act(a, obs, caps)
+        s.stop()                                    # Esc Esc while this call runs
+        return r
+    s.inbox.put(Utterance("停", "esc"))             # an old one, from before anything ran, stops nothing
+    s.desk.act = esc_after_the_first
+    _, r, waiting = call(_use(1, "look"), _use(2, "act", commands="click #1\nclick #1"), _use(3, "act", commands="key up"))
+    assert "喊停" in r["result"]["content"][0]["text"] and waiting["result"]["isError"] and s.desk.acted == ["click #1"]
+    r, = call({"method": "notifications/cancelled", "params": {"requestId": 8}}, _use(8, "act", commands="key up"))
+    assert r["id"] == 8 and "没有执行" in r["result"]["content"][0]["text"] and s.desk.acted == ["click #1"]
 
 
 def test_mcp_do_task_uses_the_configured_model(tmp_path, monkeypatch):
@@ -1944,3 +1956,132 @@ def test_two_good_answers_are_enough_to_know_the_coordinate_convention(monkeypat
     monkeypatch.setattr(m.Canvas, "rect", spy)
     caps, _ = probe_grounding(None, random.Random(5), 1280, 720, lambda s: None)
     assert caps.coord_mode == mode and (caps.grounding_err_px is not None) is measured
+
+
+# ------------------------------------------------------------------ ways around the safety rules (from a review)
+def _level(a, obs, plan="", task=""):
+    from skydive_lite.guard import judge
+    return judge(a, obs, Capabilities(), task, plan).level
+
+
+def test_every_way_to_press_a_risky_button_is_asked_about():
+    send = _scene(label="发送")
+    assert _level(Action("type", target=Target(element=1), text=""), send) == "ask"        # typing clicks there first
+    assert _level(Action("type", target=Target(element=1), text="hi"), _scene("AXTextField", "发送给")) == "ok"
+    assert _level(Action("key", text="cmd+return"), send) == "ask"
+    trash = _scene(label="废纸篓")
+    assert _level(Action("drag", target=Target(x=5, y=5), target2=Target(element=1)), trash) == "ask"
+    nameless = _scene(label="")
+    assert _level(CLICK1, nameless, "点垃圾桶图标删除这封邮件") == "ask" and _level(CLICK1, nameless, "点返回箭头") == "ok"
+    assert _level(Action("type", text="do shell script"), _scene(app="Script Editor")) == "ask"
+    lock = _scene("AXCheckBox", "FileVault", app="System Settings", title="Privacy & Security")
+    assert _level(CLICK1, lock) == "ask" and _level(CLICK1, _scene("AXCheckBox", "深色", app="System Settings", title="Appearance")) == "ok"
+
+
+def test_secrets_named_by_another_program_are_not_typed(tmp_path):
+    a = Action("type", text="4111 1111 1111 1111")
+    for own, level in ((True, "ok"), (False, "deny")):
+        cfg = RunConfig(task="输入 4111 1111 1111 1111", own_words=own, trace_dir=str(tmp_path))
+        assert Agent(None, FakeEnv(), Capabilities(), cfg)._grade(a, _scene())[0] == level
+
+
+def test_a_closer_look_cannot_move_a_click_onto_a_risky_button(tmp_path, monkeypatch):
+    from skydive_lite.agent import Trace
+    env, asked = FakeEnv(), []
+    agent = Agent(None, env, Capabilities(), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    agent.ask = lambda q: asked.append(q) or "取消"
+    obs = _scene(label="发送")
+    monkeypatch.setattr(agent, "_maybe_refine", lambda a, o, *r: (CLICK1, o, "moved"))
+    ok, _ = agent._execute(Action("click", target=Target(x=900, y=700)), obs, "", Trace(agent.cfg), 1)
+    assert not ok and asked and env.acted == []
+
+
+def test_a_yes_does_not_cover_a_later_deletion(tmp_path):
+    from skydive_lite.agent import Trace
+    env, asked = FakeEnv(), []
+    agent = Agent(None, env, Capabilities(), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    agent.ask = lambda q: asked.append(q) or "确定"
+    t = Trace(agent.cfg)
+    first, dialog = _scene(label="删除"), _scene(label="删除")
+    dialog.elements.append(Element(2, "AXButton", "取消", None, (0, 0, 9, 9)))
+    agent._execute(CLICK1, first, "", t, 1)
+    agent._execute(CLICK1, dialog, "", t, 2)                     # the app's own "delete? [cancel] [delete]"
+    assert len(asked) == 1 and len(env.acted) == 2
+    agent._execute(CLICK1, first, "", t, 3)
+    agent._execute(CLICK1, _scene(label="文件 B"), "", t, 4)       # picks something else
+    agent._execute(CLICK1, dialog, "", t, 5)
+    assert len(asked) == 3
+
+
+def test_stop_during_a_question_or_closer_look_prevents_the_action(tmp_path):
+    from skydive_lite.agent import Trace
+    from skydive_lite.live import Inbox, Utterance
+    env = FakeEnv()
+    agent = Agent(None, env, Capabilities(), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    agent.inbox = Inbox()
+    agent.inbox.put(Utterance("停", "esc"))
+    ok, line = agent._execute(CLICK1, _scene(label="下一页"), "", Trace(agent.cfg), 1)
+    assert not ok and "喊停" in line and env.acted == [] and agent.inbox.pending()
+
+
+def test_records_are_private_and_without_secrets(tmp_path):
+    from skydive_lite.agent import Trace
+    from skydive_lite.desktop import format_elements
+    t = Trace(RunConfig(task="t", trace_dir=str(tmp_path / "runs")))
+    key = "sk-" + "a1B2" * 8
+    t.write("response", text=f"key {key} card 4111-1111-1111-1111 order 1234567890123456")
+    t.close()
+    text = open(t.path).read()
+    assert key not in text and "4111-1111" not in text and "1234567890123456" in text
+    assert os.stat(t.path).st_mode & 0o777 == 0o600
+    assert key not in format_elements([Element(1, "AXStaticText", key, None, (0, 0, 9, 9))])
+
+
+def test_nothing_is_looked_at_after_stop_sharing_until_the_next_request(tmp_path, eyes, monkeypatch):
+    from skydive_lite import desktop as dk
+    d = dk.Desktop(dk.CuaDriver(), eyes=eyes)
+    eyes.can_see, eyes.user_stopped = False, True
+    monkeypatch.setattr(dk, "front_app", lambda: pytest.fail("looked"))
+    agent = Agent(ScriptBrain([]), d, Capabilities(), RunConfig(task="t", trace_dir=str(tmp_path)), log=lambda s: None)
+    r = agent.run()
+    assert r.status == "needs_user" and "停止共享" in r.summary
+    eyes.allow_again()
+    assert eyes.can_see and not eyes.user_stopped
+
+
+def test_a_button_that_became_risky_since_the_look_is_not_pressed(eyes, monkeypatch):
+    d, obs, clicks = _press_desk(eyes, monkeypatch)
+    obs.elements.append(Element(5, "AXButton", "下一步", None, (0, 80, 10, 10), "e1:9", 20))
+    r = d.act(Action("click", target=Target(element=5)), obs, Capabilities())
+    assert not r["ok"] and "立即付款" in r["error"] and not clicks
+
+
+def test_input_is_refused_when_the_screen_has_moved_on(eyes, monkeypatch):
+    from skydive_lite import desktop as dk
+    d, obs, clicks = _press_desk(eyes, monkeypatch)
+    typed = []
+    monkeypatch.setattr(dk.native, "type_text", typed.append)
+    monkeypatch.setattr(dk, "front_app", lambda: (77, "Mail"))
+    d._front_pid = 20
+    assert "Mail" in d.act(Action("type", text="hi"), obs, Capabilities())["error"] and not typed
+    monkeypatch.setattr(dk, "front_app", lambda: (20, "Test"))
+    monkeypatch.setattr(eyes, "secret_focus", lambda: True)
+    assert "密码" in d.act(Action("type", text="hi"), obs, Capabilities())["error"] and not typed
+    prompt = {"window_id": 9, "pid": 9, "app_name": next(iter(dk.SYSTEM_PROMPT_APPS)), "title": "", "layer": 0, "alpha": 1.0,
+              "bounds": {"x": 0, "y": 0, "width": 400, "height": 200}}
+    monkeypatch.setattr(dk.native, "windows_front_to_back", lambda: [prompt])
+    assert "权限" in d.act(Action("click", target=Target(element=4)), obs, Capabilities())["error"] and not clicks
+
+
+def test_an_app_is_opened_by_name_only(monkeypatch):
+    from skydive_lite import desktop as dk
+    monkeypatch.setattr(dk.subprocess, "run", lambda *a, **k: pytest.fail("opened"))
+    d = dk.Desktop.__new__(dk.Desktop)
+    assert not d.open_app("/tmp/evil.app")["ok"] and not d.open_app("--args")["ok"]
+
+
+def test_screenshots_and_keys_are_not_sent_in_the_clear():
+    from skydive_lite.providers import OpenAICompat, ProviderError, nearby
+    assert all(map(nearby, ("localhost", "127.0.0.1", "192.168.1.5", "mac.local", "gpu"))) and not nearby("api.example.com")
+    with pytest.raises(ProviderError, match="https"):
+        OpenAICompat(base_url="http://api.example.com/v1", model="m", api_key="k")._new_conn()

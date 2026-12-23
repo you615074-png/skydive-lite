@@ -217,6 +217,18 @@ class Eyes:
             raise HelperError(str(r.get("error")))
         return r["lines"]
 
+    def allow_again(self) -> None:
+        """The user has asked for something new after "Stop Sharing"."""
+        self.can_see, self.user_stopped = True, False
+
+    def name(self, token: str) -> str:
+        """What a listed control is called right now."""
+        return self.call("name", timeout=0.5, token=token).get("name", "")
+
+    def secret_focus(self) -> bool:
+        """Is the cursor in a password field?"""
+        return bool(self.call("focus", timeout=0.5).get("secure"))
+
     def press(self, token: str) -> str:
         """done | unsure (delivered, no answer) | gone (control disappeared) | unsupported (nothing happened)."""
         return self.call("press", token=token)["result"]

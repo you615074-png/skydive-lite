@@ -11,6 +11,10 @@ ACTION_KINDS = (
 )
 
 
+class NeedsUser(RuntimeError):
+    """The run cannot go on without the user; the message says why."""
+
+
 @dataclass(frozen=True)
 class Target:
     """Where an action points: an element number from the current observation, or model-space coordinates."""

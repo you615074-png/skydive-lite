@@ -25,6 +25,7 @@ from . import __version__
 from .agent import Agent, RunConfig, Trace, observation_text
 from .codec import LINE_PROTOCOL_HELP, DecodeError, decode_line
 from .guard import detect_blocker
+from .live import Inbox, Utterance
 from .types import Capabilities
 
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -56,8 +57,10 @@ class Server:
         self.obs: Any = None
         self.jobs: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.running: Any = None                # id of the call being worked on
+        self.closed = False
         self.dropped: set[Any] = set()          # cancelled before they started
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()           # one message at a time on stdout
+        self._turn = threading.Lock()           # starting and stopping a call
         self._model: tuple[Any, Capabilities] | None = None
         self.pixels = Capabilities(vision=True, tools=True, coord_mode="pixel")
 
@@ -78,11 +81,7 @@ class Server:
             return
         method, rid, params = m["method"], m.get("id"), m.get("params") or {}
         if method == "notifications/cancelled":
-            if params.get("requestId") == self.running and self.running is not None:
-                from .live import Utterance
-                self.inbox.put(Utterance("停", "mcp"))
-            else:
-                self.dropped.add(params.get("requestId"))
+            self.cancel(params.get("requestId"))
         elif rid is None:
             return
         elif method == "initialize":
@@ -100,12 +99,34 @@ class Server:
         else:
             self.send({"id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
 
+    def cancel(self, rid: Any) -> None:
+        with self._turn:
+            if rid is not None and rid == self.running:
+                self.inbox.put(Utterance("停", "mcp"))
+            else:
+                self.dropped.add(rid)
+
+    def stop(self, close: bool = False) -> None:
+        """Esc Esc, or the client is gone: stop what is running and forget what is waiting."""
+        with self._turn:
+            self.closed = self.closed or close
+            if self.running is not None:
+                self.inbox.put(Utterance("停", "esc"))
+            for m in list(self.jobs.queue):
+                if m is not None:
+                    self.dropped.add(m["id"])
+
     def work(self) -> None:
         while (m := self.jobs.get()) is not None:
-            if m["id"] in self.dropped:
-                self.dropped.discard(m["id"])
-                continue
-            self.running = m["id"]
+            with self._turn:
+                if self.closed:
+                    return
+                if m["id"] in self.dropped:
+                    self.dropped.discard(m["id"])
+                    self.send({"id": m["id"], "result": {"content": [{"type": "text", "text": "用户喊停，没有执行。"}], "isError": True}})
+                    continue
+                self.inbox.drain()              # a stop that came after the previous call had ended
+                self.running = m["id"]
             p = m.get("params") or {}
             args = p.get("arguments") or {}
             try:
@@ -158,7 +179,7 @@ class Server:
             raise RuntimeError(f"一次要给 1 到 {MAX_COMMANDS} 条命令。")
         if why := detect_blocker(self.obs):
             raise RuntimeError(why)
-        agent = Agent(None, self.desk, self.pixels, RunConfig(task="", refine="off"), log=log)      # type: ignore[arg-type]
+        agent = Agent(None, self.desk, self.pixels, RunConfig(task="", refine="off", own_words=False), log=log)      # type: ignore[arg-type]
         agent.inbox, agent.ask, agent.hands = self.inbox, self.ask, self.hands
         trace = Trace(agent.cfg)
         trace.write("run_start", task="（由其他 agent 操作）", caps=self.pixels.to_json(), use_tools=False)
@@ -167,8 +188,7 @@ class Server:
             for i, a in enumerate(actions):
                 if i:
                     time.sleep(0.06)
-                if self.inbox.pending():                    # Esc Esc, or the call was cancelled
-                    self.inbox.drain()
+                if self.inbox.stopped():                    # Esc Esc, or the call was cancelled
                     lines.append("用户喊停，后面的没有执行。")
                     failed = True
                     break
@@ -195,9 +215,8 @@ class Server:
             self._model = self.connect()
         client, caps = self._model
         agent = Agent(client, self.desk, caps, RunConfig(task=task, max_steps=min(40, int(args.get("max_steps") or 25)),
-                                                         use_tools=caps.tools), log=log)
+                                                         use_tools=caps.tools, own_words=False), log=log)
         agent.inbox, agent.ask, agent.hands = self.inbox, self.ask, self.hands
-        self.inbox.drain()
         r = agent.run()
         self.obs = None                                     # the numbers the caller knows are no longer valid
         return {"content": [{"type": "text", "text": f"{r.status}：{r.summary}\n（{r.steps} 步，{r.seconds:.0f} 秒）"}],
@@ -216,8 +235,8 @@ def log(*a: Any) -> None:
 class Asker:
     """Shows where the agent acts and puts questions to the person at the Mac. Windows appear on first use."""
 
-    def __init__(self, desk: Any):
-        self.desk, self.panel = desk, None
+    def __init__(self, desk: Any, inbox: Any):
+        self.desk, self.inbox, self.panel = desk, inbox, None
         self.dead = False
 
     def _open(self) -> Any:
@@ -242,11 +261,13 @@ class Asker:
                 p.events.get_nowait()
         p.heard("另一个 agent 正在操作这台电脑")
         p.asked(question)
-        answer = None
-        with contextlib.suppress(queue.Empty):
-            end = time.monotonic() + timeout
-            while answer is None:
-                m = p.events.get(timeout=max(0.01, end - time.monotonic()))
+        answer, end = None, time.monotonic() + timeout
+        while answer is None and time.monotonic() < end:
+            if self.inbox.stopped():                    # Esc Esc, or the caller has cancelled
+                answer = "停"
+                break
+            with contextlib.suppress(queue.Empty):
+                m = p.events.get(timeout=0.1)
                 answer = "停" if "stop" in m else m.get("answer") or m.get("text")
         p.send("ask", text="")
         p.send("hide")
@@ -261,7 +282,7 @@ def main(a: argparse.Namespace) -> None:
     out, sys.stdout = sys.stdout, sys.stderr            # stdout carries the protocol only
     from .app import load_choice
     from .cli import get_caps, listen_to_hands, make_client, make_desktop
-    from .live import Inbox, TimedEnv
+    from .live import TimedEnv
     c = load_choice()
 
     def connect() -> tuple[Any, Capabilities]:
@@ -272,11 +293,11 @@ def main(a: argparse.Namespace) -> None:
 
     desk = make_desktop(a)
     inbox = Inbox()
-    hands = listen_to_hands(inbox)
-    asker = Asker(desk)
+    asker = Asker(desk, inbox)
     env = TimedEnv(desk)
     env.ui = asker
-    s = Server(env, inbox, connect, out, asker, hands)
+    s = Server(env, inbox, connect, out, asker)
+    hands = s.hands = listen_to_hands(inbox, s.stop)
     worker = threading.Thread(target=s.work, daemon=True)
     worker.start()
     try:
@@ -286,8 +307,7 @@ def main(a: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        from .live import Utterance
-        inbox.put(Utterance("停", "mcp"))               # the client is gone: stop what is still running
+        s.stop(close=True)
         s.jobs.put(None)
         worker.join(5)
         asker.close()

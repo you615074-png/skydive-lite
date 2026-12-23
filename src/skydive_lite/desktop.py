@@ -13,10 +13,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import coords, native
-from .guard import SENSITIVE_APPS
+from .guard import RISKY, SENSITIVE_APPS, redact
 from .helper import Eyes, HelperError
 from .imaging import changed_pixels, crop_png, model_size, png_size, thumbnail, to_model_jpeg
-from .types import Action, Capabilities, Element, Frame, Observation, Target
+from .types import Action, Capabilities, Element, Frame, NeedsUser, Observation, Target
 
 DEFAULT_APP = "~/.hermes/tools/cua-driver-0.21.0-darwin-arm64/CuaDriver.app"
 STATE_DIR = os.path.expanduser("~/.local/state/skydive-lite")
@@ -129,6 +129,10 @@ class CuaDriver:
         return data
 
 
+class SharingStopped(DriverError, NeedsUser):
+    """The user clicked "Stop Sharing" in the menu bar."""
+
+
 def screen_locked() -> bool:
     p = subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True)
     return 'CGSSessionScreenIsLocked"=Yes' in p.stdout
@@ -229,7 +233,7 @@ def format_elements(elements: list[Element]) -> str:
         if e.value and e.value != e.label:
             s += f" = {e.value!r}"
         lines.append(s)
-    return "\n".join(lines)
+    return redact("\n".join(lines))
 
 
 class Desktop:
@@ -346,6 +350,10 @@ class Desktop:
                 mw, mh, _ = model_size(w, h, self.max_edge, self.min_edge if kind == "window" else 0)
                 return Frame(jpeg=shot.jpeg(x, y, w, h, mw, mh), capture_w=w, capture_h=h, model_w=mw, model_h=mh,
                              scale=self.scale, thumb=shot.gray(x, y, w, h), offset_x=x, offset_y=y, region=kind)
+        # cua-driver captures everything there is, so this way is closed while something private is on the screen
+        for w in native.windows_front_to_back():
+            if w.get("app_name") in self.hidden and w.get("alpha", 1.0) > 0.05 and _overlap(w["bounds"], region_pts):
+                raise DriverError(f"「{w['app_name']}」的窗口也在画面里，它受保护，所以没有截图。请先把它最小化。")
         png, cw, ch = self._capture()
         ox = oy = 0
         src, kind = png, "screen"
@@ -440,7 +448,8 @@ class Desktop:
         # fallback: cua-driver's list (z_index is not always reliable; see docs/STATUS.md)
         ws = self.d.call("list_windows", {}).get("windows", [])
         mine = [w for w in ws if w.get("pid") == pid and w.get("is_on_screen") and w.get("layer") == 0
-                and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60 and w.get("app_name") not in SKIP_APPS]
+                and w["bounds"]["width"] >= 80 and w["bounds"]["height"] >= 60 and w.get("app_name") not in SKIP_APPS
+                and w.get("app_name") not in self.protect]
         return max(mine, key=lambda w: w.get("z_index") or 0) if mine else None
 
     def _with_popups(self, win: dict[str, Any], pid: int | None) -> dict[str, float]:
@@ -485,6 +494,8 @@ class Desktop:
 
     def observe(self, step: int, _retry: bool = True, only: dict[str, Any] | None = None) -> Observation:
         """Look at the front window (or at the window `only`, wherever it lies)."""
+        if self.eyes is not None and self.eyes.user_stopped:
+            raise SharingStopped("你点了“停止共享”，所以不再看屏幕了。要继续，再说一次要做什么就行。")
         self._revive()
         pid, app = front_app()
         try:
@@ -677,6 +688,8 @@ class Desktop:
         reliably activate an app that is already running, so LaunchServices (`open`) is used first.
         """
         name = name.strip().removesuffix(".app")
+        if "/" in name or name.startswith("-"):
+            return {"ok": False, "error": "open_app 只接受应用的名字，不接受文件路径"}
         is_bundle = re.fullmatch(r"[\w-]+(\.[\w-]+){2,}", name) is not None
         p = subprocess.run(["open", "-b" if is_bundle else "-a", name], capture_output=True, text=True, timeout=30)
         if p.returncode != 0:
@@ -719,16 +732,21 @@ class Desktop:
         f = self.pt_to_px or 1.0
         return x / f, y / f
 
-    def protected_at(self, x: float, y: float) -> str:
-        """Name of the protected app whose window is topmost at capture pixel (x, y), else ""."""
+    def window_at(self, x: float, y: float) -> dict[str, Any] | None:
+        """The topmost window at capture pixel (x, y)."""
         px, py = self._pt(int(x), int(y))
         for w in native.windows_front_to_back():
             b = w["bounds"]
             if w.get("app_name") in SKIP_APPS or w.get("alpha", 1.0) <= 0.05 or w.get("layer", 0) > 101:
                 continue
             if b["x"] <= px < b["x"] + b["width"] and b["y"] <= py < b["y"] + b["height"]:
-                return w["app_name"] if w.get("app_name") in self.protect else ""
-        return ""
+                return w
+        return None
+
+    def protected_at(self, x: float, y: float) -> str:
+        """Name of the protected app whose window is topmost at capture pixel (x, y), else ""."""
+        w = self.window_at(x, y)
+        return w["app_name"] if w is not None and w.get("app_name") in self.protect else ""
 
     def _blocked(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any] | None:
         """Refuse actions that would land in a protected app (the user's own chat / terminal / editor)."""
@@ -743,15 +761,29 @@ class Desktop:
                     x, y, _ = self.resolve(t, obs, caps)
                     pts.append((x, y))
         for x, y in pts:
-            if (name := self.protected_at(x, y)):
+            w = self.window_at(x, y)
+            name = (w or {}).get("app_name") or ""
+            if name in self.protect:
                 return {"ok": False, "error": f"这个位置是用户自己在用的「{name}」窗口，受保护，不会点击。"
                                              "请先用 open_app 切到要操作的应用。"}
+            # the picture this was decided on is older than the screen: somebody switched windows since
+            if (w is not None and self.view == "window" and obs.pid and w.get("layer") == 0
+                    and w.get("pid") not in (obs.pid, self._front_pid) and not any(h in name for h in PANEL_HINTS)):
+                return {"ok": False, "error": f"那个位置现在被「{name}」的窗口挡住了，没有点。请看新截图再决定"}
         if a.kind in ("key", "type", "scroll") and not pts:
-            _, app = front_app()
+            pid, app = front_app()
+            if a.kind != "scroll" and self._front_pid and pid and pid != self._front_pid:
+                return {"ok": False, "error": f"前台刚切换成了「{app}」，没有输入。请看新截图再决定"}
             if app in self.protect:
                 return {"ok": False, "error": f"当前前台是用户自己在用的「{app}」，受保护，按键/输入不会发出。"
                                              "请先用 open_app 切到要操作的应用。"}
         return None
+
+    def _secret_focus(self) -> bool:
+        if self.eyes is not None and self.eyes.can_press:
+            with contextlib.suppress(HelperError):
+                return self.eyes.secret_focus()
+        return native.secure_input()
 
     @staticmethod
     def _key_of(el: Element) -> tuple[Any, ...]:
@@ -795,6 +827,11 @@ class Desktop:
         key = self._key_of(el)
         desc = f'#{el.idx} {el.role[2:]} "{el.label}"'
         try:
+            now = ""
+            with contextlib.suppress(HelperError):
+                now = self.eyes.name(el.token or "")
+            if now and now != el.label and RISKY.search(now) and not RISKY.search(el.label or ""):
+                return {"ok": False, "target": desc, "error": f"这个按钮刚刚变成了“{now[:40]}”，没有按。请看新截图再决定"}
             r = self.eyes.press(el.token or "")
         except HelperError as e:
             return {"ok": False, "target": desc, "error": f"按下后没有得到确认（{e}），请看新截图确认结果"}
@@ -808,6 +845,9 @@ class Desktop:
 
     def act(self, a: Action, obs: Observation, caps: Capabilities) -> dict[str, Any]:
         self._acted_at = time.monotonic()
+        if a.kind not in ("wait", "point", "done", "fail") and not obs.system_prompt and not self.dry_run \
+                and (prompt := self.system_prompt_window()):
+            return {"ok": False, "error": f"刚弹出了系统权限窗口（{prompt}），没有执行。这要用户本人处理"}
         r = self._press(a, obs) if a.kind == "click" else None
         if r is None:
             r = self._act(a, obs, caps)
@@ -870,7 +910,7 @@ class Desktop:
             if self.dry_run:
                 return {"ok": True, "dry_run": f"scroll {desc} {a.direction}"}
             if fast:
-                native.scroll(*self._pt(x, y), a.direction or "down", a.amount or 3)
+                native.scroll(*self._pt(x, y), a.direction or "down", min(max(a.amount or 3, 1), 30))
                 return {"ok": True, "target": desc, "via": "native"}
             r = self.d.call("scroll", {"x": x, "y": y, "direction": a.direction, "amount": a.amount or 3,
                                        "scope": "desktop", "session": s})
@@ -903,6 +943,9 @@ class Desktop:
                 return {"ok": True, "dry_run": f"type {a.text!r}"}
             if a.target is not None:
                 time.sleep(0.12)
+            if self._secret_focus():
+                return {"ok": False, "target": desc,
+                        "error": "光标在密码框里：密码必须由用户本人输入，请调用 fail 说明需要用户输入密码"}
             if fast:
                 native.type_text(a.text or "")
                 r = {"ok": True}
@@ -920,6 +963,11 @@ class Desktop:
                                               "session": s})
             return {"ok": True, "target": desc}
         return {"ok": False, "error": f"不支持的动作 {a.kind}"}
+
+
+def _overlap(a: dict[str, float], b: dict[str, float] | None) -> bool:
+    return b is None or (a["x"] < b["x"] + b["width"] and b["x"] < a["x"] + a["width"]
+                         and a["y"] < b["y"] + b["height"] and b["y"] < a["y"] + a["height"])
 
 
 def _inside(f: dict[str, Any], b: dict[str, Any]) -> bool:

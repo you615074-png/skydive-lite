@@ -13,10 +13,10 @@ from typing import Any, Protocol
 
 from .codec import LINE_PROTOCOL_HELP, TOOL_SPECS, DecodeError, coord_sentence, decode_text, decode_tool_call
 from .coords import OutOfBounds
-from .guard import detect_blocker, judge
+from .guard import detect_blocker, judge, redact
 from .intent import is_stop, yes_or_no
 from .providers import ChatResult, ProviderError, StreamAborted, image_part
-from .types import Action, Capabilities, Observation, Usage
+from .types import Action, Capabilities, NeedsUser, Observation, Usage
 
 RUNS_DIR = os.path.expanduser("~/.local/state/skydive-lite/runs")
 
@@ -51,6 +51,7 @@ class RunConfig:
     refine: str = "auto"            # zoom-in second look for coordinate clicks: auto (screen view only) | on | off
     guard: bool = True              # stop on system permission prompts, captchas, payment pages
     confirm_all: bool = False       # ask before every action, not only before risky ones
+    own_words: bool = True          # the task was written by the user, not by another program
     stream: bool = True             # tools mode: execute each tool call as soon as it has streamed in
 
 
@@ -106,19 +107,24 @@ def observation_text(obs: Observation, caps: Capabilities) -> str:
     return "\n".join(parts)
 
 
+def _plan(intent: str) -> str:
+    """The last sentence of what the model says: the thing it is about to do."""
+    return re.split(r"(?<=[。；！!;])\s*", intent.strip().replace("\n", " ").rstrip("。；;"))[-1]
+
+
 class Trace:
     def __init__(self, cfg: RunConfig):
-        os.makedirs(cfg.trace_dir, exist_ok=True)
+        os.makedirs(cfg.trace_dir, mode=0o700, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.path = os.path.join(cfg.trace_dir, f"{stamp}.jsonl")
         self.frames_dir = os.path.join(cfg.trace_dir, stamp + "-frames") if cfg.keep_frames else ""
         if self.frames_dir:
-            os.makedirs(self.frames_dir, exist_ok=True)
-        self._f = open(self.path, "a", encoding="utf-8")
+            os.makedirs(self.frames_dir, mode=0o700, exist_ok=True)
+        self._f = open(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8")
 
     def write(self, event: str, **kw: Any) -> None:
         kw = {"t": round(time.time(), 3), "event": event, **kw}
-        self._f.write(json.dumps(kw, ensure_ascii=False, default=str) + "\n")
+        self._f.write(redact(json.dumps(kw, ensure_ascii=False, default=str)) + "\n")
         self._f.flush()
 
     def frame(self, step: int, jpeg: bytes) -> None:
@@ -374,6 +380,8 @@ class Agent:
                 self.history.append(self._obs_message(obs, prefix="\n".join(prefix_lines)))
         except KeyboardInterrupt:
             status, summary = "interrupted", "用户中断"
+        except NeedsUser as e:
+            status, summary = "needs_user", str(e)
         finally:
             secs = time.time() - t0
             trace.write("run_end", status=status, summary=summary, steps=step, seconds=round(secs, 1),
@@ -383,9 +391,9 @@ class Agent:
                          trace_path=trace.path)
 
     # ---------------------------------------------------------------- execution
-    def _grade(self, a: Action, obs: Observation) -> tuple[str, str]:
+    def _grade(self, a: Action, obs: Observation, intent: str = "") -> tuple[str, str]:
         """(ok | ask | deny, why). Every action the model decides on goes through here."""
-        v = judge(a, obs, self.caps, self.cfg.task)
+        v = judge(a, obs, self.caps, self.cfg.task if self.cfg.own_words else "", _plan(intent))
         if v.level == "ok" and self.cfg.confirm_all and a.kind not in ("wait", "point", "ask_user", "done", "fail"):
             e = obs.element(a.target.element) if a.target is not None and a.target.is_element else None   # type: ignore[arg-type]
             return "ask", "要执行 " + a.describe() + (f"（{e.label or e.value or e.role[2:]}）" if e is not None else "")
@@ -409,7 +417,7 @@ class Agent:
         if agreed == (why, False) and cancel:
             trace.write("confirm", step=step, question=why, answer="", allowed=True)
             return None                 # the app's own "delete? [cancel] [delete]" after the user has just said yes
-        plan = re.split(r"(?<=[。；！!;])\s*", intent.strip().replace("\n", " ").rstrip("。；;"))[-1][:70]
+        plan = _plan(intent)[:70]
         answer = self.ask(why + "，可以吗？" + (f"（它的打算：{plan}）" if plan else "")) if self.ask is not None else None
         yes = yes_or_no(answer) if answer is not None else None
         trace.write("confirm", step=step, question=why, answer=answer, allowed=yes is True)
@@ -438,13 +446,20 @@ class Agent:
     def _execute(self, a: Action, obs: Observation, intent: str, trace: Trace, step: int) -> tuple[bool, str]:
         t_act = time.time()
         try:
-            level, why = self._grade(a, obs)
+            level, why = self._grade(a, obs, intent)
+            if level == "ok" and a.kind not in ("wait", "point"):
+                self._agreed = None             # a yes covers the very next thing only
             r = {"ok": False, "error": why} if level == "deny" else self._question(a, trace, step) \
                 if a.kind == "ask_user" else self._consent(why, obs, intent, trace, step) if level == "ask" \
                 else self._hands_off(a, obs)
             if r is None:
                 a2, obs2, note = self._maybe_refine(a, obs, intent, trace, step)
-                r = self.env.act(a2, obs2, self.caps)
+                if a2 is not a and level == "ok":       # the closer look may have moved it onto something else
+                    level, why = self._grade(a2, obs2, intent)
+                    r = {"ok": False, "error": why} if level == "deny" else \
+                        self._consent(why, obs, intent, trace, step) if level == "ask" else None
+                if r is None:
+                    r = {"ok": False, "error": "用户喊停"} if self._stopped() else self.env.act(a2, obs2, self.caps)
                 if note:
                     r.setdefault("refine", note)
         except OutOfBounds as e:
@@ -459,6 +474,11 @@ class Agent:
         trace.write("action", step=step, action=a.describe(), result=r, ms=round((time.time() - t_act) * 1000),
                     t_rel=round(t_act - self._t_turn, 3))
         return ok, line
+
+    def _stopped(self) -> bool:
+        """Has the user called a stop that nobody has read yet?"""
+        stopped = getattr(self.inbox, "stopped", None)
+        return bool(stopped()) if stopped is not None else False
 
     def _user_spoke(self) -> bool:
         """Something new from the user. Waits while they are still in the middle of a sentence."""
@@ -484,7 +504,7 @@ class Agent:
                 a = decode_tool_call(c["name"], c["arguments"], c["id"])
             except DecodeError:
                 return
-            if a.kind in ("done", "fail", "ask_user") or self._grade(a, obs)[0] == "ask":
+            if a.kind in ("done", "fail", "ask_user") or self._grade(a, obs, text)[0] == "ask":
                 state["stop"] = True          # handled once the reply is complete; the user may take a while to answer
                 return
             if live:

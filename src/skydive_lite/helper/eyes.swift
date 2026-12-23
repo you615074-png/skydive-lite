@@ -303,10 +303,26 @@ func list(_ id: Int, pid: pid_t, window: CGWindowID, clip: CGRect, limit: Int, b
     reply(id, ["ok": true, "elements": out, "truncated": cut, "ms": Date().timeIntervalSince(t0) * 1000])
 }
 
-func press(_ id: Int, token: String) {
+func listed(_ token: String) -> AXUIElement? {
     let p = token.dropFirst().split(separator: ":").compactMap { Int($0) }
-    guard p.count == 2, let l = lists.first(where: { $0.gen == p[0] }), p[1] < l.els.count else { return reply(id, ["result": "gone"]) }
-    let t0 = Date(), e = l.els[p[1]]
+    guard p.count == 2, let l = lists.first(where: { $0.gen == p[0] }), p[1] < l.els.count else { return nil }
+    return l.els[p[1]]
+}
+func name(_ id: Int, token: String) {
+    guard let e = listed(token) else { return reply(id, ["name": ""]) }
+    AXUIElementSetMessagingTimeout(e, 0.3)
+    let v = get(e, attrs).map(text)
+    reply(id, ["name": v.count > 2 ? (v[1].isEmpty ? v[2] : v[1]) : ""])
+}
+func focus(_ id: Int) {
+    let all = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(all, 0.3)
+    guard let e = one(all, "AXFocusedUIElement"), CFGetTypeID(e) == AXUIElementGetTypeID() else { return reply(id, ["secure": false]) }
+    reply(id, ["secure": text(one(e as! AXUIElement, "AXSubrole")) == "AXSecureTextField" || text(one(e as! AXUIElement, "AXRole")) == "AXSecureTextField"])
+}
+func press(_ id: Int, token: String) {
+    guard let e = listed(token) else { return reply(id, ["result": "gone"]) }
+    let t0 = Date()
     AXUIElementSetMessagingTimeout(e, 0.6)
     let r = AXUIElementPerformAction(e, kAXPressAction as CFString)
     let res: String
@@ -336,6 +352,8 @@ func handle(_ m: [String: Any]) {
         list(id, pid: pid_t(m["pid"] as? Int ?? 0), window: CGWindowID(m["window"] as? Int ?? 0),
              clip: rect(m["clip"]) ?? CGRect(x: -1e5, y: -1e5, width: 2e5, height: 2e5), limit: m["limit"] as? Int ?? 1500, budget: m["budget"] as? Double ?? 1.0)
     case "text": reading.async { readText(id) }
+    case "name": name(id, token: m["token"] as? String ?? "")
+    case "focus": focus(id)
     case "press": press(id, token: m["token"] as? String ?? "")
     case "grab":
         let o = m["out"] as? [Int]

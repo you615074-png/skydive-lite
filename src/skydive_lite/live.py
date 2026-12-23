@@ -112,6 +112,11 @@ class Inbox:
     def pending(self) -> bool:
         return not self.q.empty()
 
+    def stopped(self) -> bool:
+        """Is there an unread "stop"? Leaves it in the queue."""
+        with self.q.mutex:
+            return any(is_stop(u.text) and not is_exit(u.text) for u in self.q.queue)
+
     def ask(self, question: str, timeout: float = 60.0) -> str | None:
         """Put a question to the user and wait for what they say or type next. None: no answer."""
         self.asking = question
@@ -518,6 +523,7 @@ class ScreenWatcher(threading.Thread):
         self.latest_at = 0.0
         self.latest_event = -1          # stream event number the latest observation is based on
         self.samples = 0
+        self.off = False                # the user clicked "Stop Sharing": only look when asked to do something
 
     def run(self) -> None:
         while not self.stopped.is_set():
@@ -558,7 +564,8 @@ class ScreenWatcher(threading.Thread):
                 and eyes.events == self.latest_event and not self.env.scene_changed())
 
     def resume(self) -> None:
-        self.active.set()
+        if not self.off:
+            self.active.set()
 
     def pause(self) -> Any:
         """Stop sampling and return the latest observation if it is fresh enough, else None."""
@@ -708,6 +715,10 @@ class LiveSession:
             self.env.first_action_at = None
             t0 = u.t_said
             cached = self.watcher.pause() if self.watcher is not None else None
+            if (eyes := getattr(self.env.env, "eyes", None)) is not None and eyes.user_stopped:
+                eyes.allow_again()                  # a new request is a new permission, for this request
+                if self.watcher is not None:
+                    self.watcher.off = True
             try:
                 obs = cached if cached is not None else self.env.observe(0)
             except Exception as e:                  # e.g. the window cannot be captured: say so, keep the session
@@ -717,10 +728,14 @@ class LiveSession:
                 self.records.append(TurnRecord(text, u.source, "model", "error", None, time.time() - t0, str(e)))
                 continue
             acts, path = (quick_action(text, obs), "fast") if self.fast_path else (None, "fast")
-            if not acts:
+            if obs.system_prompt:                   # permission dialogs are the user's own; the agent loop says so
+                acts = None
+            elif not acts and not getattr(self.make_cfg(text), "confirm_all", False):
                 acts, path = self._ask_local(text, obs), "local"
                 if acts and u.more and self.inbox.wait_settled():
                     self.log("    （话还没说完，按完整的一句重新判断）")
+                    continue
+                if acts and self.inbox.stopped():
                     continue
             if acts:
                 self.reused += cached is not None
@@ -796,7 +811,7 @@ class LiveSession:
     def _quick(self, text: str, obs: Any) -> str | None:
         """Run a simple interjected command right away (mid-task). Returns what was done, or None."""
         acts = quick_action(text, obs)
-        if not acts:
+        if not acts or obs.system_prompt:
             return None
         lines = []
         for a in acts:

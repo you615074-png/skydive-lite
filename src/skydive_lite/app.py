@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any
 
@@ -45,8 +46,8 @@ def save_key(name: str, key: str) -> None:
     os.makedirs(HOME, exist_ok=True)
     lines = open(ENV, encoding="utf-8").read().splitlines() if os.path.exists(ENV) else []
     lines = [ln for ln in lines if not ln.startswith(name + "=")] + [f"{name}={key}"]
-    tmp = ENV + ".new"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+    fd, tmp = tempfile.mkstemp(dir=HOME, prefix=".env.")            # new file, readable only by the user
+    with open(fd, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.replace(tmp, ENV)
 
@@ -85,14 +86,15 @@ class App:
             if not caps.vision:
                 raise SystemExit("这个模型看不了图，请换一个带视觉的")
         except (Exception, SystemExit) as e:
-            if key:
-                os.environ.pop(env, None)
-                if before is not None:
-                    os.environ[env] = before
             why = str(e)
             why = "API Key 不对" if re.search(r"\b(401|403)\b", why) else "没有这个模型名" if re.search(r"\b404\b|not.?exist", why) else why
             self.panel.send("setup_result", ok=False, text=why[:160])
             return
+        finally:
+            if key:                                     # programs we start later need not inherit it
+                os.environ.pop(env, None)
+                if before is not None:
+                    os.environ[env] = before
         if key:
             save_key(env, key)
         save_choice(provider=provider, model=model)

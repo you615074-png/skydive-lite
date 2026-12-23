@@ -184,11 +184,11 @@ def make_desktop(a: argparse.Namespace, **kw: Any) -> Any:
     return desk
 
 
-def listen_to_hands(inbox: Any) -> Any:
+def listen_to_hands(inbox: Any, on_stop: Any = None) -> Any:
     """Esc Esc = emergency stop; also tells when the user is at the keyboard."""
     from .live import Utterance
     from .native import UserInput
-    hands = UserInput(on_stop=lambda: inbox.put(Utterance("停", "esc")))
+    hands = UserInput(on_stop=on_stop or (lambda: inbox.put(Utterance("停", "esc"))))
     if hands.begin():
         print("== 急停：连按两次 Esc")
         return hands
